@@ -5,16 +5,23 @@
 # python-preference = "only-managed"
 # ///
 import base64
+import contextlib
 import dataclasses
 import functools
 import hashlib
+import http.client
+import http.server
 import io
 import itertools
 import json
 import os
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
+import tempfile
+import threading
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -972,6 +979,189 @@ def test_load_trust_store_env_and_empty(tmp_path, monkeypatch):
     with pytest.raises(pix.PixError) as e:
         pix.load_trust_store()
     assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+# ---- fetch ----
+
+@contextlib.contextmanager
+def tls_server(pki, routes):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, headers, body = routes.get(self.path, (404, {}, b""))
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            if "Content-Length" not in headers:
+                self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    with tempfile.TemporaryDirectory() as d:
+        chain, key = Path(d, "chain.pem"), Path(d, "key.pem")
+        chain.write_bytes(b"".join(c.public_bytes(serialization.Encoding.PEM) for c in (pki.site_cert, pki.inter)))
+        key.write_bytes(pki.site_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                   serialization.NoEncryption()))
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(chain, key)
+    class Server(http.server.ThreadingHTTPServer):
+        def handle_error(self, request, client_address):  # clients abort on purpose in some tests
+            pass
+
+    srv = Server(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield srv.server_address[1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
+def client_ctx(pki):
+    return ssl.create_default_context(cadata=pki.root.public_bytes(serialization.Encoding.PEM).decode())
+
+
+def test_https_get_ok_returns_chain():
+    pki = make_pki(site_host="localhost")
+    with tls_server(pki, {"/p": (200, {"Content-Type": "application/jose"}, b"abc")}) as port:
+        r = pix.https_get(f"https://localhost:{port}/p", "application/jose", context=client_ctx(pki))
+    assert (r.body, r.content_type, r.tls_version in ("TLSv1.2", "TLSv1.3")) == (b"abc", "application/jose", True)
+    assert r.peer_chain[0] == pki.site_cert.public_bytes(DER)
+    assert r.peer_chain[1] == pki.inter.public_bytes(DER)
+
+
+@pytest.mark.parametrize("route, match", [((302, {"Location": "/x"}, b""), "302"),
+                                          ((200, {}, b"x" * 2048), "large")])
+def test_https_get_errors(route, match):
+    pki = make_pki(site_host="localhost")
+    with tls_server(pki, {"/p": route}) as port:
+        with pytest.raises(pix.PixError, match=match) as e:
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), max_bytes=1024)
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_untrusted_cert():
+    pki, other = make_pki(site_host="localhost"), make_pki()
+    with tls_server(pki, {"/p": (200, {}, b"")}) as port:
+        with pytest.raises(pix.PixError) as e:
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(other))
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_content_length_too_large_rejected_early():
+    pki = make_pki(site_host="localhost")
+    # Content-Length claims 2048 but no body follows: only the header check can yield "large".
+    routes = {"/p": (200, {"Content-Length": "2048"}, b"")}
+    with tls_server(pki, routes) as port:
+        with pytest.raises(pix.PixError, match="large") as e:
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), max_bytes=10)
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_missing_content_type_is_empty_and_query_sent():
+    pki = make_pki(site_host="localhost")
+    with tls_server(pki, {"/p?a=1": (200, {}, b"q")}) as port:
+        r = pix.https_get(f"https://localhost:{port}/p?a=1", "x", context=client_ctx(pki))
+    assert (r.body, r.content_type) == (b"q", "")
+
+
+def test_https_get_sends_accept_and_user_agent():
+    pki = make_pki(site_host="localhost")
+    seen = {}
+
+    orig = http.client.HTTPSConnection.request
+
+    def spy(self, method, url, body=None, headers={}, **kw):
+        seen.update(headers)
+        return orig(self, method, url, body, headers, **kw)
+    with tls_server(pki, {"/": (200, {}, b"")}) as port:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(http.client.HTTPSConnection, "request", spy)
+            pix.https_get(f"https://localhost:{port}", "application/jose", context=client_ctx(pki))
+    assert seen == {"Accept": "application/jose", "User-Agent": "pix.py"}
+
+
+def test_https_get_enforces_tls12_minimum_without_lowering():
+    pki = make_pki(site_host="localhost")
+    low = client_ctx(pki)
+    low.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    strict = client_ctx(pki)
+    strict.minimum_version = ssl.TLSVersion.TLSv1_3
+    with tls_server(pki, {"/": (200, {}, b"")}) as port:
+        pix.https_get(f"https://localhost:{port}/", "x", context=low)
+        assert low.minimum_version == ssl.TLSVersion.TLSv1_2
+        pix.https_get(f"https://localhost:{port}/", "x", context=strict)
+        assert strict.minimum_version == ssl.TLSVersion.TLSv1_3
+
+
+@pytest.mark.parametrize("url", ["http://localhost/p", "ftp://localhost/p", "https://u:p@localhost/p",
+                                 "https://u@localhost/p", "https://local host/p", "https://localhost/p\tq",
+                                 "https://localhost/p\nq", " https://localhost/p", "https://localhost/\x7f",
+                                 "https://localhost/\x00", "localhost/p", "https:///p"])
+def test_https_get_rejects_bad_urls_before_connecting(url, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("must not connect")
+    monkeypatch.setattr(http.client, "HTTPSConnection", boom)
+    with pytest.raises(pix.PixError) as e:
+        pix.https_get(url, "x")
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_connection_refused_names_host():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    with pytest.raises(pix.PixError, match="127.0.0.1") as e:
+        pix.https_get(f"https://127.0.0.1:{port}/", "x", timeout=2)
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_http_exception_mapped(monkeypatch):
+    class Boom:
+        def __init__(self, *a, **k): pass
+        def request(self, *a, **k): raise http.client.RemoteDisconnected("bye")
+        def close(self): pass
+    monkeypatch.setattr(http.client, "HTTPSConnection", Boom)
+    with pytest.raises(pix.PixError, match="example.com") as e:
+        pix.https_get("https://example.com/", "x")
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_fetch_jws_and_jwks(monkeypatch):
+    calls = []
+    monkeypatch.setattr(pix, "https_get", lambda url, accept, **kw: calls.append((url, accept)) or
+                        pix.Response(b"B", "", [], "TLSv1.3"))
+    assert pix.fetch_jws("pix.example.com/cob/abc", {"a": "b c"}).body == b"B"
+    assert pix.fetch_jws("pix.example.com/cob/abc").body == b"B"
+    assert pix.fetch_jwks("https://pix.example.com/jwks") == b"B"
+    assert calls == [("https://pix.example.com/cob/abc?a=b+c", "application/jose"),
+                     ("https://pix.example.com/cob/abc", "application/jose"),
+                     ("https://pix.example.com/jwks", "application/json")]
+
+
+def test_fetch_jws_validates_location(monkeypatch):
+    monkeypatch.setattr(pix, "https_get", lambda *a, **k: pytest.fail("must not fetch"))
+    with pytest.raises(pix.PixError):
+        pix.fetch_jws("https://pix.example.com/x")
+
+
+@pytest.mark.parametrize("jku", [" https://pix.example.com/jwks", "https://pix.exa\tmple.com/jwks",
+                                 "https://pix.example.com/jw\nks", "https://pix.example.com/jwks\x7f",
+                                 "https://pix.example.com/jwks "])
+def test_verify_jku_host_rejects_whitespace_and_control(jku):
+    pki = make_pki()
+    resp = pix.Response(make_jws(pki, {}, jku=jku), "application/jose", [], "TLSv1.3")
+    def boom(url):
+        raise AssertionError("must not fetch")
+    r = pix.verify_dynamic("pix.example.com/cob/a", resp, boom, pki.trust, NOW)
+    assert status(r)["jku-host"] == "FAIL" and not r.trusted
 
 
 if __name__ == "__main__":

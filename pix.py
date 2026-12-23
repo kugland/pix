@@ -13,6 +13,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
@@ -309,6 +310,70 @@ def read_image(path: Path) -> str:
     return results[0].text
 
 # ---- fetch ----
+
+def _has_ctl(text: str) -> bool:
+    return any(ord(c) <= 0x20 or ord(c) == 0x7F for c in text)
+
+
+def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
+              timeout: float = 10.0, max_bytes: int = 1 << 20) -> "Response":
+    def fail(msg: str):
+        raise PixError(msg, EXIT_NETWORK)
+
+    if _has_ctl(url):
+        fail("refusing URL with whitespace or control characters")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+        host = parts.hostname
+    except ValueError:
+        fail("refusing malformed URL")
+    if parts.scheme != "https":
+        fail("refusing non-https URL")
+    if "@" in parts.netloc:
+        fail("refusing URL with userinfo")
+    if not host:
+        fail("refusing URL without host")
+    path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+
+    ctx = context if context is not None else ssl.create_default_context()
+    if ctx.minimum_version < ssl.TLSVersion.TLSv1_2:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+
+    conn = None
+    try:
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        conn.request("GET", path, headers={"Accept": accept, "User-Agent": "pix.py"})
+        # The handshake finished in request(); read TLS state before getresponse(), which
+        # closes the socket for HTTP/1.0 or "Connection: close" replies.
+        sock = conn.sock
+        chain = list(sock.get_verified_chain())  # DER bytes, leaf first
+        tls_version = sock.version() or ""
+        resp = conn.getresponse()
+        if resp.status != 200:
+            fail(f"HTTP {resp.status} from {host}")
+        declared = resp.getheader("Content-Length")
+        if declared is not None and declared.strip().isdigit() and int(declared) > max_bytes:
+            fail(f"response too large from {host}")
+        body = resp.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            fail(f"response too large from {host}")
+        return Response(body, resp.getheader("Content-Type") or "", chain, tls_version)
+    except (OSError, ssl.SSLError, TimeoutError, http.client.HTTPException) as e:
+        raise PixError(f"cannot fetch from {host}: {e}", EXIT_NETWORK) from e
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def fetch_jws(location: str, params: dict[str, str] | None = None, **kw) -> "Response":
+    validate_location(location)
+    query = "?" + urllib.parse.urlencode(params) if params else ""
+    return https_get("https://" + location + query, "application/jose", **kw)
+
+
+def fetch_jwks(jku: str, **kw) -> bytes:
+    return https_get(jku, "application/json", **kw).body
 
 # ---- verify ----
 
@@ -629,6 +694,8 @@ def _jku_host_check(jku, location: str) -> None:
 
     if not isinstance(jku, str):
         fail("jku is not a string")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in jku):
+        fail("jku contains whitespace or control characters")
     try:
         parts = urllib.parse.urlsplit(jku)
         port = parts.port

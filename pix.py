@@ -14,15 +14,18 @@ import binascii
 import hashlib
 import hmac
 import json
+import os
 import re
+import ssl
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 import zxingcpp
 from cryptography import x509
@@ -530,6 +533,299 @@ def verify_signature(alg: str, key, signing_input: bytes, signature: bytes) -> N
             key.verify(signature, signing_input, pad, h)
     except InvalidSignature:
         raise CheckFailed("signature", "signature does not verify") from None
+
+
+@dataclass
+class Response:
+    body: bytes
+    content_type: str
+    peer_chain: list[bytes]
+    tls_version: str
+
+
+@dataclass
+class Check:
+    name: str
+    status: str
+    detail: str = ""
+
+
+@dataclass
+class Report:
+    checks: list[Check]
+    payload: dict | None = None
+
+    @property
+    def failed(self) -> bool:
+        return any(c.status == "FAIL" for c in self.checks)
+
+    @property
+    def trusted(self) -> bool:
+        return any(c.name == "signature" and c.status == "PASS" for c in self.checks)
+
+
+def location_kind(location: str) -> Literal["cob", "cobv", "rec"]:
+    segments = location.split("/")[1:]
+    if "cobv" in segments:
+        return "cobv"
+    if "rec" in segments:
+        return "rec"
+    return "cob"
+
+
+def _location_host(location: str) -> str:
+    return location.split("/", 1)[0].lower()
+
+
+def check_host(location: str, allow_homolog: bool) -> Check:
+    host = _location_host(location).rsplit("@", 1)[-1].split(":", 1)[0]
+    if not host.split(".", 1)[0].endswith("-h"):
+        return Check("host-production", "PASS")
+    if allow_homolog:
+        return Check("host-production", "WARN", f"{host} looks like a homologation (test) host")
+    return Check("host-production", "FAIL",
+                 f"{host} looks like a homologation (test) host; use --allow-homolog to accept")
+
+
+_EV_OID = x509.ObjectIdentifier("2.23.140.1.1")
+
+
+def _site_checks(resp: Response) -> list[Check]:
+    ev_name, wc_name = "site-cert-ev", "site-cert-no-wildcard"
+    try:
+        if not resp.peer_chain:
+            raise ValueError("no peer certificate")
+        leaf = x509.load_der_x509_certificate(resp.peer_chain[0])
+    except (ValueError, TypeError) as e:
+        detail = f"cannot read site certificate: {e}"
+        return [Check(ev_name, "FAIL", detail), Check(wc_name, "FAIL", detail)]
+    try:
+        pols = leaf.extensions.get_extension_for_class(x509.CertificatePolicies).value
+        ev = any(p.policy_identifier == _EV_OID for p in pols)
+        ev_check = (Check(ev_name, "PASS") if ev else
+                    Check(ev_name, "FAIL", "certificate policies lack the EV OID 2.23.140.1.1"))
+    except x509.ExtensionNotFound:
+        ev_check = Check(ev_name, "FAIL", "certificate has no CertificatePolicies extension")
+    except ValueError as e:
+        ev_check = Check(ev_name, "FAIL", f"cannot read certificate policies: {e}")
+    try:
+        names = []
+        try:
+            san = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            names += san.get_values_for_type(x509.DNSName)
+        except x509.ExtensionNotFound:
+            pass
+        names += [a.value for a in leaf.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)]
+        wild = [n for n in names if isinstance(n, str) and n.startswith("*.")]
+        wc_check = (Check(wc_name, "FAIL", f"wildcard name: {wild[0]}") if wild else Check(wc_name, "PASS"))
+    except ValueError as e:
+        wc_check = Check(wc_name, "FAIL", f"cannot read certificate names: {e}")
+    return [ev_check, wc_check]
+
+
+def _jku_host_check(jku, location: str) -> None:
+    def fail(detail):
+        raise CheckFailed("jku-host", detail)
+
+    if not isinstance(jku, str):
+        fail("jku is not a string")
+    try:
+        parts = urllib.parse.urlsplit(jku)
+        port = parts.port
+        hostname = parts.hostname
+    except ValueError:
+        fail("jku is not a valid URL")
+    if parts.scheme != "https":
+        fail("jku must use https")
+    if "@" in parts.netloc:
+        fail("jku must not contain userinfo")
+    if port not in (None, 443):
+        fail(f"jku port {port} is not allowed")
+    if hostname is None or hostname.lower() != _location_host(location):
+        fail(f"jku host {hostname!r} differs from the location host")
+
+
+def _parse_ts(value) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("not a string")
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+def _int_field(cal: dict, name: str, default: int) -> int:
+    v = cal.get(name, default)
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        raise ValueError(f"{name} is not a non-negative integer")
+    return v
+
+
+def _expiry_check(payload: dict, kind: str, now: datetime) -> Check:
+    name = "payload-expiry"
+    try:
+        cal = payload.get("calendario")
+        if not isinstance(cal, dict):
+            raise ValueError("missing calendario")
+        if kind == "cobv":
+            due = date.fromisoformat(cal["dataDeVencimento"])
+            last = due + timedelta(days=_int_field(cal, "validadeAposVencimento", 30))
+            ok, detail = last >= now.date(), f"expired on {last}"
+        else:
+            end = _parse_ts(cal["criacao"]) + timedelta(seconds=_int_field(cal, "expiracao", 86400))
+            ok, detail = end > now, f"expired at {end.isoformat()}"
+    except (KeyError, ValueError, TypeError, OverflowError) as e:
+        return Check(name, "WARN", f"cannot determine expiry: {e!r}")
+    return Check(name, "PASS") if ok else Check(name, "WARN", detail)
+
+
+def _payload_checks(payload: dict, kind: str, qr_txid: str, now: datetime) -> list[Check]:
+    txid = payload.get("txid")
+    if _nonempty_str(txid) and (qr_txid == "***" or txid == qr_txid):
+        txid_check = Check("payload-txid", "PASS")
+    elif not _nonempty_str(txid):
+        txid_check = Check("payload-txid", "WARN", "payload has no txid")
+    else:
+        txid_check = Check("payload-txid", "WARN", f"payload txid {txid!r} differs from the QR code's {qr_txid!r}")
+    st = payload.get("status")
+    status_check = (Check("payload-status", "PASS") if st == "ATIVA"
+                    else Check("payload-status", "WARN", f"status is {st!r}, expected 'ATIVA'"))
+    key_check = (Check("payload-key", "PASS") if _nonempty_str(payload.get("chave"))
+                 else Check("payload-key", "WARN", "payload has no chave"))
+    return [txid_check, status_check, _expiry_check(payload, kind, now), key_check]
+
+
+_CHAIN_STEPS = ("jws-format", "jws-alg", "jws-header", "jku-host", "jwk-select",
+                "x5c-thumbprint", "jwk-matches-cert", "x5c-chain", "signature")
+_PAYLOAD_STEPS = ("payload-txid", "payload-status", "payload-expiry", "payload-key")
+
+
+def verify_dynamic(location: str, resp: Response, fetch_jwks: Callable[[str], bytes],
+                   trust: list[x509.Certificate], now: datetime, qr_txid: str = "***") -> Report:
+    kind = location_kind(location)
+    checks: list[Check] = []
+    checks.append(Check("tls", "PASS") if resp.tls_version in ("TLSv1.2", "TLSv1.3")
+                  else Check("tls", "FAIL", f"TLS version {resp.tls_version!r} is below 1.2"))
+    checks += _site_checks(resp)
+    checks.append(Check("site-cert-registered", "SKIPPED",
+                        "Pix certificate registry is only available to Pix participants"))
+    mime = (resp.content_type or "").split(";", 1)[0].strip().lower()
+    checks.append(Check("content-type", "PASS") if mime == "application/jose"
+                  else Check("content-type", "WARN", f"expected application/jose, got {resp.content_type!r}"))
+
+    done: dict[str, Check] = {}
+    failed_name: str | None = None
+
+    def run(name: str, fn):
+        nonlocal failed_name
+        try:
+            result = fn()
+        except CheckFailed as e:
+            done[name] = Check(name, "FAIL", e.detail)
+            failed_name = name
+            return None
+        done[name] = Check(name, "PASS")
+        return result
+
+    state: dict = {}
+
+    def step_format():
+        state["header"], state["payload"], state["sig"], state["si"] = parse_jws(resp.body.strip(b" \t\r\n\x0b\x0c"))
+
+    def step_alg():
+        state["alg"] = check_alg(state["header"])
+
+    def step_select():
+        try:
+            jwks = json.loads(fetch_jwks(state["header"]["jku"]))
+        except (ValueError, RecursionError):
+            raise CheckFailed("jwk-select", "JWK Set is not valid JSON") from None
+        if not isinstance(jwks, dict):
+            raise CheckFailed("jwk-select", "JWK Set is not a JSON object")
+        state["jwk"] = select_jwk(jwks, state["header"], state["alg"])
+
+    def step_thumb():
+        jwk = state["jwk"]
+        try:
+            cert = x509.load_der_x509_certificate(base64.b64decode(jwk["x5c"][0], validate=True))
+        except (ValueError, TypeError) as e:
+            raise CheckFailed("x5c-thumbprint", f"x5c[0] is not a valid certificate: {e}") from None
+        state["cert"] = cert
+        check_thumbprint(cert, state["header"])
+
+    def step_signature():
+        try:
+            verify_signature(state["alg"], jwk_public_key(state["jwk"]), state["si"], state["sig"])
+        except (ValueError, TypeError, KeyError) as e:
+            raise CheckFailed("signature", f"{type(e).__name__}: {e}") from None
+
+    steps = [
+        ("jws-format", step_format),
+        ("jws-alg", step_alg),
+        ("jws-header", lambda: check_header(state["header"])),
+        ("jku-host", lambda: _jku_host_check(state["header"]["jku"], location)),
+        ("jwk-select", step_select),
+        ("x5c-thumbprint", step_thumb),
+        ("jwk-matches-cert", lambda: check_jwk_matches_cert(state["jwk"], state["cert"])),
+        ("x5c-chain", lambda: verify_chain(state["jwk"]["x5c"], trust, now)),
+        ("signature", step_signature),
+    ]
+    for name, fn in steps:
+        if failed_name is not None:
+            done[name] = Check(name, "SKIPPED", f"skipped: {failed_name} failed")
+            continue
+        run(name, fn)
+    checks += [done[n] for n in _CHAIN_STEPS]
+
+    report = Report(checks)
+    if kind == "rec":
+        checks += [Check(n, "SKIPPED", "not applicable to recurrence payloads") for n in _PAYLOAD_STEPS]
+    elif done["signature"].status != "PASS":
+        checks += [Check(n, "SKIPPED", f"skipped: {failed_name} failed") for n in _PAYLOAD_STEPS]
+    else:
+        try:
+            payload = json.loads(state["payload"])
+        except (ValueError, RecursionError):
+            payload = None
+        if not isinstance(payload, dict):
+            checks.append(Check("payload-txid", "FAIL", "payload is not a JSON object"))
+            checks += [Check(n, "SKIPPED", "skipped: payload-txid failed") for n in _PAYLOAD_STEPS[1:]]
+        else:
+            report.payload = payload
+            checks += _payload_checks(payload, kind, qr_txid, now)
+    return report
+
+
+def _read_certs(data: bytes) -> list[x509.Certificate]:
+    try:
+        return x509.load_pem_x509_certificates(data)
+    except ValueError:
+        return []
+
+
+def load_trust_store() -> list[x509.Certificate]:
+    paths = ssl.get_default_verify_paths()
+    files = [os.environ.get("SSL_CERT_FILE"), paths.cafile]
+    dirs = [os.environ.get("SSL_CERT_DIR"), paths.capath]
+    certs: dict[bytes, x509.Certificate] = {}
+
+    def add(path: Path) -> None:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return
+        for c in _read_certs(data):
+            certs.setdefault(c.public_bytes(serialization.Encoding.DER), c)
+
+    for f in filter(None, files):
+        if Path(f).is_file():
+            add(Path(f))
+    for d in filter(None, dirs):
+        if Path(d).is_dir():
+            for p in sorted(Path(d).iterdir()):
+                if p.is_file():  # follows symlinks (hashed *.0 names)
+                    add(p)
+    if not certs:
+        raise PixError("no trusted CA certificates found", EXIT_NETWORK)
+    return list(certs.values())
 
 # ---- cli ----
 

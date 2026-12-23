@@ -11,6 +11,7 @@ import hashlib
 import io
 import itertools
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -690,6 +691,215 @@ def test_make_jws_alg_override_and_delete():
     pki = make_pki()
     h, *_ = pix.parse_jws(make_jws(pki, {}, alg="PS256", alg_override="none", kid=None))
     assert h["alg"] == "none" and "kid" not in h
+
+
+# ---- verify_dynamic: tests ----
+
+DER = serialization.Encoding.DER
+
+
+def run_verify(pki=None, payload=None, location="pix.example.com/cob/abc",
+               content_type="application/jose", body=None, resp_kw=None, qr_txid="***", **jws_kw):
+    pki = pki or make_pki()
+    payload = payload or {"txid": "t1", "status": "ATIVA", "chave": "k",
+                          "calendario": {"criacao": "2026-12-23T10:00:00Z", "expiracao": 3600}}
+    resp = pix.Response(make_jws(pki, payload, **jws_kw) if body is None else body, content_type,
+                        [pki.site_cert.public_bytes(DER)], "TLSv1.3")
+    for k, v in (resp_kw or {}).items():
+        setattr(resp, k, v)
+    jwks = json.dumps({"keys": [make_jwk(pki)]}).encode()
+    return pix.verify_dynamic(location, resp, lambda url: jwks, pki.trust, NOW, qr_txid)
+
+
+def status(report): return {c.name: c.status for c in report.checks}
+
+
+def test_verify_all_pass():
+    r = run_verify()
+    s = status(r)
+    assert s.pop("site-cert-registered") == "SKIPPED"
+    assert set(s.values()) == {"PASS"} and r.trusted and not r.failed
+    assert list(status(r)) == ["tls", "site-cert-ev", "site-cert-no-wildcard", "site-cert-registered",
+        "content-type", "jws-format", "jws-alg", "jws-header", "jku-host", "jwk-select",
+        "x5c-thumbprint", "jwk-matches-cert", "x5c-chain", "signature",
+        "payload-txid", "payload-status", "payload-expiry", "payload-key"]
+    assert r.payload["txid"] == "t1"
+
+
+def test_verify_jku_other_host_cascades():
+    r = run_verify(jku="https://evil.example.net/jwks")
+    s = status(r)
+    assert s["jku-host"] == "FAIL"
+    assert s["jwk-select"] == s["signature"] == s["payload-status"] == "SKIPPED"
+    assert not r.trusted and r.payload is None
+    assert [c for c in r.checks if c.name == "signature"][0].detail == "skipped: jku-host failed"
+
+
+@pytest.mark.parametrize("jku", ["https://pix.example.com:8443/jwks", "https://u:p@pix.example.com/jwks",
+                                 "https://u@pix.example.com/jwks", "http://pix.example.com/jwks",
+                                 "https://pix.example.com:bad/jwks", "//pix.example.com/jwks"])
+def test_verify_jku_host_rejects(jku):
+    r = run_verify(jku=jku)
+    assert status(r)["jku-host"] == "FAIL" and not r.trusted
+
+
+def test_verify_jku_host_accepts_443_and_case():
+    assert status(run_verify(jku="https://PIX.Example.com:443/jwks"))["signature"] == "PASS"
+
+
+@pytest.mark.parametrize("kw, check", [
+    (dict(alg_override="none"), "jws-alg"),
+    (dict(kid="nope"), "jwk-select"),
+    (dict(x5t=None), "jws-header"),
+    (dict(jku=5), "jws-header"),
+])
+def test_verify_header_failures(kw, check):
+    assert status(run_verify(**kw))[check] == "FAIL"
+
+
+def test_verify_site_cert_failures_do_not_block_signature():
+    s = status(run_verify(pki=make_pki(ev=False, wildcard=True)))
+    assert s["site-cert-ev"] == s["site-cert-no-wildcard"] == "FAIL" and s["signature"] == "PASS"
+
+
+def test_verify_empty_peer_chain_and_garbage_leaf():
+    for chain in ([], [b"junk"]):
+        s = status(run_verify(resp_kw={"peer_chain": chain}))
+        assert s["site-cert-ev"] == s["site-cert-no-wildcard"] == "FAIL" and s["signature"] == "PASS"
+
+
+def test_verify_tls_version():
+    assert status(run_verify(resp_kw={"tls_version": "TLSv1.1"}))["tls"] == "FAIL"
+    assert status(run_verify(resp_kw={"tls_version": "TLSv1.2"}))["tls"] == "PASS"
+
+
+def test_verify_body_trailing_newline():
+    pki = make_pki()
+    body = make_jws(pki, {"txid": "t"})
+    r = run_verify(pki=pki, body=body + b"\r\n")
+    assert r.trusted
+
+
+def test_verify_payload_warnings():
+    r = run_verify(payload={"txid": "t1", "status": "CONCLUIDA", "chave": "k",
+                            "calendario": {"criacao": "2026-12-20T00:00:00Z", "expiracao": 60}})
+    s = status(r)
+    assert s["payload-status"] == s["payload-expiry"] == "WARN" and not r.failed
+
+
+def test_verify_non_object_payload_is_untrusted_content_but_signed():
+    for pl in ([], "x", 5, None):
+        pki = make_pki()
+        h = {"alg": "PS256", "jku": "https://pix.example.com/jwks", "kid": "k1", "x5t": make_jwk(pki)["x5t"]}
+        si = (_b64u(json.dumps(h).encode()) + "." + _b64u(json.dumps(pl).encode())).encode()
+        hh = hashes.SHA256()
+        sig = pki.sign_key.sign(si, padding.PSS(padding.MGF1(hh), 32), hh)
+        r = run_verify(pki=pki, body=si + b"." + _b64u(sig).encode())
+        s = status(r)
+        assert s["signature"] == "PASS" and r.trusted and r.payload is None
+        assert s["payload-txid"] == "FAIL" and s["payload-status"] == s["payload-key"] == "SKIPPED"
+
+
+def test_verify_txid_check():
+    pl = {"txid": "t1", "status": "ATIVA", "chave": "k", "calendario": {"criacao": "2026-12-23T10:00:00Z"}}
+    assert status(run_verify(payload=pl, qr_txid="t1"))["payload-txid"] == "PASS"
+    assert status(run_verify(payload=pl, qr_txid="t2"))["payload-txid"] == "WARN"
+    assert status(run_verify(payload={**pl, "txid": ""}))["payload-txid"] == "WARN"
+    assert status(run_verify(payload={**pl, "txid": 7}))["payload-txid"] == "WARN"
+
+
+def test_verify_expiry_never_raises():
+    base = {"txid": "t", "status": "ATIVA", "chave": "k"}
+    for cal in (None, {}, {"criacao": 5}, {"criacao": "garbage"}, {"criacao": "2026-12-23T10:00:00Z", "expiracao": "x"},
+                {"criacao": "2026-12-23T10:00:00Z", "expiracao": 10**30}, {"criacao": "2026-12-23T10:00:00Z", "expiracao": True}):
+        r = run_verify(payload={**base, "calendario": cal})
+        assert status(r)["payload-expiry"] == "WARN" and r.trusted
+    naive = {**base, "calendario": {"criacao": "2026-12-23T10:00:00"}}  # naive => UTC, default 24h
+    assert status(run_verify(payload=naive))["payload-expiry"] == "PASS"
+
+
+def test_verify_cobv_expiry_and_rec_skips():
+    pl = {"txid": "t", "status": "ATIVA", "chave": "k",
+          "calendario": {"dataDeVencimento": "2026-12-01", "validadeAposVencimento": 30}}
+    assert status(run_verify(payload=pl, location="pix.example.com/cobv/x"))["payload-expiry"] == "PASS"
+    pl["calendario"]["validadeAposVencimento"] = 5
+    assert status(run_verify(payload=pl, location="pix.example.com/cobv/x"))["payload-expiry"] == "WARN"
+    assert status(run_verify(location="pix.example.com/rec/x"))["payload-status"] == "SKIPPED"
+
+
+def test_verify_content_type():
+    assert status(run_verify(content_type="text/plain"))["content-type"] == "WARN"
+    assert status(run_verify(content_type="application/jose; charset=utf-8"))["content-type"] == "PASS"
+
+
+def test_verify_bad_jwks_bytes_and_fetch_error():
+    pki = make_pki()
+    resp = pix.Response(make_jws(pki, {}), "application/jose", [], "TLSv1.3")
+    for raw in (b"not json", b"[]", b"\xff"):
+        r = pix.verify_dynamic("pix.example.com/cob/a", resp, lambda u: raw, pki.trust, NOW)
+        assert status(r)["jwk-select"] == "FAIL" and not r.trusted
+    def boom(u): raise pix.PixError("down", pix.EXIT_NETWORK)
+    with pytest.raises(pix.PixError):
+        pix.verify_dynamic("pix.example.com/cob/a", resp, boom, pki.trust, NOW)
+
+
+def test_verify_fetch_not_called_when_jku_fails():
+    pki = make_pki()
+    resp = pix.Response(make_jws(pki, {}, jku="https://evil.example.net/j"), "application/jose", [], "TLSv1.3")
+    def boom(u): raise AssertionError("fetched")
+    assert status(pix.verify_dynamic("pix.example.com/cob/a", resp, boom, pki.trust, NOW))["jku-host"] == "FAIL"
+
+
+def test_verify_untrusted_chain_and_wrong_key_not_trusted():
+    a, b = make_pki(), make_pki()
+    resp = pix.Response(make_jws(a, {"txid": "t"}), "application/jose", [], "TLSv1.3")
+    jwks = json.dumps({"keys": [make_jwk(a)]}).encode()
+    r = pix.verify_dynamic("pix.example.com/cob/a", resp, lambda u: jwks, b.trust, NOW)
+    assert status(r)["x5c-chain"] == "FAIL" and not r.trusted
+    # JWK key swapped for another key but a's x5c: must fail jwk-matches-cert
+    bad = {**make_jwk(a), **{k: v for k, v in make_jwk(b).items() if k in ("n", "e")}}
+    r = pix.verify_dynamic("pix.example.com/cob/a", resp, lambda u: json.dumps({"keys": [bad]}).encode(), a.trust, NOW)
+    assert status(r)["jwk-matches-cert"] == "FAIL" and not r.trusted
+
+
+def test_check_host_homolog():
+    assert pix.check_host("qrcode-h.banco.com.br/x", False).status == "FAIL"
+    assert pix.check_host("qrcode-h.banco.com.br/x", True).status == "WARN"
+    assert pix.check_host("qrcode.banco.com.br/x", False).status == "PASS"
+    assert pix.check_host("QRCODE-H.banco.com.br:8443/x", False).status == "FAIL"
+
+
+def test_location_kind():
+    assert pix.location_kind("h.com/cobv/x") == "cobv"
+    assert pix.location_kind("h.com/pix/rec/x") == "rec"
+    assert pix.location_kind("h.com/cob/x") == "cob"
+
+
+@pytest.mark.skipif(not (os.environ.get("SSL_CERT_FILE") or Path("/etc/ssl/certs").exists()),
+                    reason="no system CA store")
+def test_load_trust_store_nonempty():
+    assert len(pix.load_trust_store()) > 10
+
+
+def test_load_trust_store_env_and_empty(tmp_path, monkeypatch):
+    pki = make_pki()
+    pem = pki.root.public_bytes(serialization.Encoding.PEM)
+    (tmp_path / "a.pem").write_bytes(pem + pem)
+    (tmp_path / "junk.crt").write_bytes(b"not a cert")
+    d = tmp_path / "dir"; d.mkdir()
+    (d / "hash.0").symlink_to(tmp_path / "a.pem")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "a.pem"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(d))
+    assert len(pix.load_trust_store()) >= 1
+    assert pki.root in pix.load_trust_store()
+    empty = tmp_path / "empty"; empty.mkdir()
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "junk.crt"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(empty))
+    monkeypatch.setattr(pix.ssl, "get_default_verify_paths",
+                        lambda: type("P", (), {"cafile": None, "capath": None})())
+    with pytest.raises(pix.PixError) as e:
+        pix.load_trust_store()
+    assert e.value.exit_code == pix.EXIT_NETWORK
 
 
 if __name__ == "__main__":

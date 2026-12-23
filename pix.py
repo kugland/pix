@@ -101,7 +101,7 @@ def validate_location(location: str) -> str:
         raise PixError("location must not include a scheme (https://)")
     if len(location) > 77:
         raise PixError(f"location too long ({len(location)} > 77 characters)")
-    m = LOCATION_RE.match(location)
+    m = LOCATION_RE.fullmatch(location)
     if not m:
         raise PixError(f"invalid location {location!r}: expected host.example/path")
     return m.group("host")
@@ -229,7 +229,7 @@ class PixCode:
             validate_location(self.url)
             account = tlv("25", self.url)
         else:
-            if self.txid != "***" and not TXID_RE.match(self.txid):
+            if self.txid != "***" and not TXID_RE.fullmatch(self.txid):
                 raise PixError("txid must be 1 to 25 letters or digits")
             account = tlv("01", self.key)
             if self.info is not None:

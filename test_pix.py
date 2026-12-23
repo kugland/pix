@@ -98,7 +98,7 @@ def test_encode_static_full():
     (dict(txid="has space"), "txid"), (dict(txid="x" * 26), "txid"),
     (dict(key="k" * 70, info="i" * 30), "99"), (dict(fss="123"), "fss"),
     (dict(cep="0131-010"), "cep"), (dict(name="名前"), "ASCII"),
-    (dict(info="ação"), "ASCII"),
+    (dict(info="ação"), "ASCII"), (dict(txid="abc\n"), "txid"),
 ])
 def test_encode_rejects(kwargs, msg):
     base = dict(name="N", city="C", key="k")
@@ -127,7 +127,7 @@ def test_parse_amount_bad(text):
 
 
 @pytest.mark.parametrize("loc", ["https://pix.example.com/x", "localhost/x", "pix.example.com",
-                                 "pix.example.com/" + "a" * 70, "pix.exa mple.com/x"])
+                                 "pix.example.com/" + "a" * 70, "pix.exa mple.com/x", "pix.example.com/x\n"])
 def test_validate_location_rejects(loc):
     with pytest.raises(pix.PixError):
         pix.validate_location(loc)

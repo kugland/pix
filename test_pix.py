@@ -4,11 +4,13 @@
 # [tool.uv]
 # python-preference = "only-managed"
 # ///
+import shutil
 import sys
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pix  # noqa: E402
@@ -135,6 +137,48 @@ def test_validate_location_rejects(loc):
 
 def test_validate_location_ok():
     assert pix.validate_location("pix.example.com/cobv/8b3da2f3") == "pix.example.com"
+
+
+needs_qrencode = pytest.mark.skipif(shutil.which("qrencode") is None, reason="qrencode missing")
+
+
+@needs_qrencode
+def test_qr_png_roundtrip(tmp_path):
+    out = tmp_path / "q.png"
+    pix.write_image(DYNAMIC, out)
+    assert pix.read_image(out) == DYNAMIC
+
+
+@needs_qrencode
+def test_qr_svg_and_terminal(tmp_path):
+    pix.write_image(STATIC, tmp_path / "q.svg")
+    assert (tmp_path / "q.svg").read_text().lstrip().startswith("<?xml")
+    assert "\u2580" in pix.render_terminal(STATIC) or "\u2584" in pix.render_terminal(STATIC)
+
+
+def test_write_image_bad_suffix(tmp_path):
+    with pytest.raises(pix.PixError, match="unsupported"):
+        pix.write_image(STATIC, tmp_path / "q.jpg")
+
+
+def test_read_image_no_qr(tmp_path):
+    p = tmp_path / "blank.png"
+    Image.new("L", (64, 64), 255).save(p)
+    with pytest.raises(pix.PixError, match="no QR"):
+        pix.read_image(p)
+
+
+def test_read_image_unreadable(tmp_path):
+    (tmp_path / "x.png").write_text("not an image")
+    for p in (tmp_path / "x.png", tmp_path / "missing.png"):
+        with pytest.raises(pix.PixError, match="cannot read image"):
+            pix.read_image(p)
+
+
+def test_qrencode_missing(monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(pix.PixError, match="qrencode not found"):
+        pix.render_terminal(STATIC)
 
 
 if __name__ == "__main__":

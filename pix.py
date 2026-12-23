@@ -9,10 +9,15 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import unicodedata
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Literal
+
+import zxingcpp
+from PIL import Image
 
 EXIT_OK, EXIT_INPUT, EXIT_SECURITY, EXIT_NETWORK = 0, 1, 2, 3
 PIX_GUI = "br.gov.bcb.pix"
@@ -250,6 +255,40 @@ class PixCode:
 
 
 # ---- qr ----
+
+
+def _qrencode(code: str, *args: str) -> str:
+    try:
+        r = subprocess.run(["qrencode", "-l", "M", *args], input=code, capture_output=True, text=True)
+    except FileNotFoundError:
+        raise PixError("qrencode not found; install it or run with ', qrencode'") from None
+    if r.returncode != 0:
+        raise PixError(f"qrencode failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def render_terminal(code: str) -> str:
+    return _qrencode(code, "-t", "ANSIUTF8", "-o", "-")
+
+
+def write_image(code: str, path: Path) -> None:
+    kind = {".png": "PNG", ".svg": "SVG"}.get(path.suffix.lower())
+    if kind is None:
+        raise PixError(f"unsupported image type {path.suffix!r} (use .png or .svg)")
+    _qrencode(code, "-t", kind, "-o", str(path))
+
+
+def read_image(path: Path) -> str:
+    try:
+        with Image.open(path) as img:
+            results = zxingcpp.read_barcodes(img.convert("RGBA"), formats=zxingcpp.BarcodeFormat.QRCode)
+    except (OSError, ValueError) as e:  # Image.open: missing file, not an image
+        raise PixError(f"cannot read image {path}: {e}") from None
+    if not results:
+        raise PixError(f"no QR code found in {path}")
+    if len(results) > 1:
+        raise PixError(f"more than one QR code in {path}")
+    return results[0].text
 
 # ---- fetch ----
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import dataclasses
 import hashlib
 import hmac
 import http.client
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import unicodedata
 import urllib.parse
+import warnings
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -31,6 +33,7 @@ from typing import Callable, Literal
 import zxingcpp
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
+from cryptography.utils import CryptographyDeprecationWarning
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
@@ -877,7 +880,10 @@ def load_trust_store() -> list[x509.Certificate]:
             data = path.read_bytes()
         except OSError:
             return
-        for c in _read_certs(data):
+        with warnings.catch_warnings():  # some system CAs have non-conforming serial numbers
+            warnings.simplefilter("ignore", CryptographyDeprecationWarning)
+            loaded = _read_certs(data)
+        for c in loaded:
             certs.setdefault(c.public_bytes(serialization.Encoding.DER), c)
 
     for f in filter(None, files):
@@ -923,9 +929,23 @@ def _format_tlv(nodes: list[dict], depth: int = 1) -> list[str]:
     return lines
 
 
+_VERIFIED = "Signature verified (certificate chain validated; Pix certificate registry not checked)"
+
+
 def _format_location(loc: dict) -> list[str]:
-    """Per-location section; extended when network verification is added."""
-    return [f"location: {loc['location']} ({loc['kind']})"]
+    lines = [f"location: {loc['location']} ({loc['kind']})"]
+    for c in loc.get("checks", []):
+        lines.append(f"  [{c['status']}] {c['name']}" + (f"  {c['detail']}" if c["detail"] else ""))
+    payload = loc.get("payload")
+    dump = json.dumps(payload, indent=2, ensure_ascii=False) if payload is not None else None
+    if loc.get("trusted"):
+        lines.append(f"  {_VERIFIED}")
+    elif dump is not None or any(
+            c["status"] == "FAIL" and c["name"] != "host-production" for c in loc.get("checks", [])):
+        lines.append("  UNTRUSTED: signature not verified; do not rely on the content below")
+    if dump is not None:
+        lines += ["  " + ln for ln in dump.splitlines()]
+    return lines
 
 
 def format_text(result: dict) -> str:
@@ -1008,6 +1028,28 @@ def _cmd_encode(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _verify_locations(p: PixCode, args: argparse.Namespace) -> list[dict]:
+    locations: list[dict] = []
+    trust = None
+    for loc, kind in [(u, k) for u, k in ((p.url, p.url and location_kind(p.url)), (p.rec_url, "rec")) if u]:
+        host = check_host(loc, args.allow_homolog)
+        report = Report([host])
+        if host.status != "FAIL":
+            params = None
+            if kind == "cobv":
+                params = {k: v for k, v in (("codMun", args.cod_mun), ("DPP", args.dpp)) if v}
+            resp = fetch_jws(loc, params)
+            if trust is None:
+                trust = load_trust_store()
+            report = verify_dynamic(loc, resp, lambda jku: fetch_jwks(jku), trust,
+                                    datetime.now(UTC), qr_txid=p.txid)
+            report.checks.insert(0, host)
+        locations.append({"location": loc, "kind": kind,
+                          "checks": [dataclasses.asdict(c) for c in report.checks],
+                          "payload": report.payload, "trusted": report.trusted})
+    return locations
+
+
 def _cmd_decode(args: argparse.Namespace) -> int:
     if args.image:
         code = read_image(args.image)
@@ -1017,9 +1059,10 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         code = sys.stdin.read()
     if not code.strip():
         raise PixError("no BR Code given")
-    result = decode_result(code, [])
+    result = decode_result(code, [] if args.offline else _verify_locations(PixCode.from_string(code), args))
     print(json.dumps(result, indent=2, ensure_ascii=False) if args.json else format_text(result))
-    return EXIT_OK
+    return EXIT_SECURITY if any(
+        c["status"] == "FAIL" for l in result["locations"] for c in l["checks"]) else EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:

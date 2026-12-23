@@ -1173,5 +1173,112 @@ def test_verify_jku_host_rejects_whitespace_and_control(jku):
     assert status(r)["jku-host"] == "FAIL" and not r.trusted
 
 
+# ---- online decode ----
+
+def fake_online(monkeypatch, pki, payload, seen):
+    def fetch_jws(loc, params=None, **kw):
+        seen.append((loc, params))
+        return pix.Response(make_jws(pki, payload), "application/jose",
+                            [pki.site_cert.public_bytes(serialization.Encoding.DER)], "TLSv1.3")
+    monkeypatch.setattr(pix, "fetch_jws", fetch_jws)
+    monkeypatch.setattr(pix, "fetch_jwks", lambda jku, **kw: json.dumps({"keys": [make_jwk(pki)]}).encode())
+    monkeypatch.setattr(pix, "load_trust_store", lambda: pki.trust)
+
+
+def _good_payload():
+    return {"txid": "t", "status": "ATIVA", "chave": "k",
+            "calendario": {"criacao": datetime.now(UTC).isoformat(), "expiracao": 3600}}
+
+
+def test_cli_online_valid(monkeypatch, capsys):
+    seen = []
+    fake_online(monkeypatch, make_pki(), _good_payload(), seen)
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
+    assert pix.main(["decode", "--json", code]) == 0
+    loc = json.loads(capsys.readouterr().out)["locations"][0]
+    assert loc["trusted"] and loc["checks"][0]["name"] == "host-production"
+    assert loc["payload"]["txid"] == "t"
+    assert seen == [("pix.example.com/cob/abc", None)]
+
+
+def test_cli_online_text_trusted(monkeypatch, capsys):
+    fake_online(monkeypatch, make_pki(), _good_payload(), [])
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
+    assert pix.main(["decode", code]) == 0
+    out = capsys.readouterr().out
+    assert "[PASS] host-production" in out
+    assert "Signature verified (certificate chain validated; Pix certificate registry not checked)" in out
+    assert '"status": "ATIVA"' in out and "UNTRUSTED" not in out
+    assert "safe" not in out.lower() and "authentic" not in out.lower()
+
+
+def test_cli_online_cobv_params(monkeypatch, capsys):
+    seen = []
+    fake_online(monkeypatch, make_pki(), {"txid": "t"}, seen)
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cobv/abc").encode()
+    pix.main(["decode", "--cod-mun", "3550308", "--dpp", "2027-01-15", code])
+    assert seen == [("pix.example.com/cobv/abc", {"codMun": "3550308", "DPP": "2027-01-15"})]
+
+
+def test_cli_online_security_failure(monkeypatch, capsys):
+    fake_online(monkeypatch, make_pki(ev=False), {"txid": "t"}, [])
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
+    assert pix.main(["decode", code]) == 2
+    assert "[FAIL] site-cert-ev" in capsys.readouterr().out
+
+
+def test_cli_online_failed_signature_is_untrusted(monkeypatch, capsys):
+    pki = make_pki()
+    fake_online(monkeypatch, pki, {"txid": "t"}, [])
+    monkeypatch.setattr(pix, "load_trust_store", lambda: make_pki().trust)  # unrelated root
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
+    assert pix.main(["decode", code]) == 2
+    out = capsys.readouterr().out
+    assert "UNTRUSTED" in out and "Signature verified" not in out
+
+
+def test_cli_online_homolog_not_fetched(monkeypatch, capsys):
+    seen = []
+    fake_online(monkeypatch, make_pki(), {}, seen)
+    code = pix.PixCode(name="N", city="C", url="qrcode-h.banco.com.br/cob/abc").encode()
+    assert pix.main(["decode", "--json", code]) == 2 and seen == []
+    loc = json.loads(capsys.readouterr().out)["locations"][0]
+    assert [c["name"] for c in loc["checks"]] == ["host-production"]
+    assert loc["trusted"] is False and loc["payload"] is None
+
+
+def test_cli_online_network_error(monkeypatch, capsys):
+    def boom(*a, **k): raise pix.PixError("connection refused", pix.EXIT_NETWORK)
+    monkeypatch.setattr(pix, "fetch_jws", boom)
+    monkeypatch.setattr(pix, "load_trust_store", lambda: [])
+    assert pix.main(["decode", DYNAMIC]) == 3
+    assert "error: connection refused" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", [[], ["--offline"]])
+def test_cli_static_or_offline_never_touches_network(monkeypatch, capsys, args):
+    def boom(*a, **k): raise AssertionError("must not be called")
+    for n in ("load_trust_store", "fetch_jws", "fetch_jwks"):
+        monkeypatch.setattr(pix, n, boom)
+    assert pix.main(["decode", *args, STATIC]) == 0
+    assert pix.main(["decode", "--offline", DYNAMIC]) == 0
+
+
+def test_cli_composite_two_locations_in_order(monkeypatch, capsys):
+    seen = []
+    fake_online(monkeypatch, make_pki(), _good_payload(), seen)
+    tlv = pix.tlv
+    body = (tlv("00", "01") + tlv("26", tlv("00", "br.gov.bcb.pix") + tlv("25", "pix.example.com/cob/abc"))
+            + tlv("52", "0000") + tlv("53", "986") + tlv("58", "BR") + tlv("59", "N") + tlv("60", "C")
+            + tlv("62", tlv("05", "***"))
+            + tlv("80", tlv("00", "br.gov.bcb.pix") + tlv("25", "pix.example.com/rec/xyz")) + "6304")
+    code = body + pix.crc16(body)
+    pix.main(["decode", "--json", code])
+    locs = json.loads(capsys.readouterr().out)["locations"]
+    assert [(l["location"], l["kind"]) for l in locs] == [
+        ("pix.example.com/cob/abc", "cob"), ("pix.example.com/rec/xyz", "rec")]
+    assert [s[0] for s in seen] == ["pix.example.com/cob/abc", "pix.example.com/rec/xyz"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

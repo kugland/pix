@@ -916,6 +916,23 @@ def load_trust_store() -> list[x509.Certificate]:
 # ---- cli ----
 
 
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})  # controls, format chars, line/para separators
+_NAMED_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _escape_char(c: str) -> str:
+    if c in _NAMED_ESCAPES:
+        return _NAMED_ESCAPES[c]
+    o = ord(c)
+    return f"\\x{o:02x}" if o < 0x100 else f"\\u{o:04x}" if o < 0x10000 else f"\\U{o:08x}"
+
+
+def printable(text: object) -> str:
+    """Escape characters that could break lines or drive the terminal (untrusted text output)."""
+    return "".join(_escape_char(c) if unicodedata.category(c) in _ESCAPED_CATEGORIES else c
+                   for c in str(text))
+
+
 def _field_dict(f: Field) -> dict:
     return {"id": f.id, "value": f.value, "children": [_field_dict(c) for c in f.children]}
 
@@ -939,7 +956,8 @@ def decode_result(code: str, locations: list[dict]) -> dict:
 def _format_tlv(nodes: list[dict], depth: int = 1) -> list[str]:
     lines: list[str] = []
     for n in nodes:
-        lines.append(f"{'  ' * depth}{n['id']}: {n['value'] if not n['children'] else ''}".rstrip())
+        value = printable(n["value"]) if not n["children"] else ""
+        lines.append(f"{'  ' * depth}{printable(n['id'])}: {value}".rstrip())
         lines.extend(_format_tlv(n["children"], depth + 1))
     return lines
 
@@ -948,9 +966,10 @@ _VERIFIED = "Signature verified (certificate chain validated; Pix certificate re
 
 
 def _format_location(loc: dict) -> list[str]:
-    lines = [f"location: {loc['location']} ({loc['kind']})"]
+    lines = [f"location: {printable(loc['location'])} ({printable(loc['kind'])})"]
     for c in loc.get("checks", []):
-        lines.append(f"  [{c['status']}] {c['name']}" + (f"  {c['detail']}" if c["detail"] else ""))
+        detail = f"  {printable(c['detail'])}" if c["detail"] else ""
+        lines.append(f"  [{printable(c['status'])}] {printable(c['name'])}{detail}")
     payload = loc.get("payload")
     dump = json.dumps(payload, indent=2, ensure_ascii=False) if payload is not None else None
     checks = loc.get("checks", [])
@@ -962,13 +981,13 @@ def _format_location(loc: dict) -> list[str]:
         lines.append(f"  UNTRUSTED: signature is valid but {nfail} check(s) failed" if sig_ok and nfail
                      else "  UNTRUSTED: signature not verified")
     if dump is not None:
-        lines += ["  " + ln for ln in dump.splitlines()]
+        lines += ["  " + printable(ln) for ln in dump.split("\n")]  # json escapes C0, not C1/U+2028
     return lines
 
 
 def format_text(result: dict) -> str:
-    lines = [f"kind: {result['kind']}"]
-    lines += [f"{k}: {v}" for k, v in result["fields"].items() if v not in (None, "")]
+    lines = [f"kind: {printable(result['kind'])}"]
+    lines += [f"{k}: {printable(v)}" for k, v in result["fields"].items() if v not in (None, "")]
     lines.append("tlv:")
     lines += _format_tlv(result["tlv"])
     for loc in result["locations"]:
@@ -1091,12 +1110,12 @@ def main(argv: list[str] | None = None) -> int:
         debug = args.debug
         return _cmd_encode(args) if args.command == "encode" else _cmd_decode(args)
     except PixError as e:
-        print(f"error: {e.message}", file=sys.stderr)
+        print(f"error: {printable(e.message)}", file=sys.stderr)
         return e.exit_code
     except Exception as e:
         if debug:
             raise
-        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        print(f"error: {type(e).__name__}: {printable(e)}", file=sys.stderr)
         return EXIT_INPUT
 
 

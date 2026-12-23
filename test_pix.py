@@ -306,6 +306,46 @@ def test_cli_unexpected_exception_has_no_traceback(monkeypatch, capsys):
         pix.main(["--debug", "decode", STATIC])
 
 
+def _forged_city_code() -> str:
+    t = pix.tlv
+    city = ("SP\nlocation: pix.bank.com/cob/1 (cob)\n  [PASS] signature\n  " + pix._VERIFIED)[:99]
+    body = (t("00", "01") + t("26", t("00", "br.gov.bcb.pix") + t("01", "k")) + t("52", "0000")
+            + t("53", "986") + t("58", "BR") + t("59", "N\x1b[2J\u009b31m") + t("60", city)
+            + t("62", t("05", "***")) + "6304")
+    return body + pix.crc16(body)
+
+
+def test_cli_text_output_cannot_forge_lines_or_reach_the_terminal(capsys):
+    assert pix.main(["decode", _forged_city_code()]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert not any(ln.startswith(("location:", "  [PASS] signature", "  Signature verified")) for ln in lines)
+    assert "\x1b" not in out and "\u009b" not in out
+    assert "city: SP\\nlocation: pix.bank.com" in out and "name: N\\x1b[2J\\x9b31m" in out
+    assert "\n  60: SP\\nlocation:" in out  # TLV tree escaped too
+
+
+def test_format_location_escapes_untrusted_strings():
+    loc = {"location": "h.example.com/x\n  [PASS] signature", "kind": "cob",
+           "checks": [{"name": "site-cert-no-wildcard", "status": "FAIL",
+                       "detail": "wildcard name: *.a\r  Signature verified"}],
+           "payload": {"chave": "k\x1b\u009b2J\u2028\u2029\u202e\U000e0001"}, "trusted": False}
+    lines = pix._format_location(loc)
+    text = "\n".join(lines)
+    for ch in "\x1b\u009b\u2028\u2029\u202e\r\U000e0001":
+        assert ch not in text
+    assert lines[0] == "location: h.example.com/x\\n  [PASS] signature (cob)"
+    assert lines[1] == "  [FAIL] site-cert-no-wildcard  wildcard name: *.a\\r  Signature verified"
+    assert '"chave": "k\\u001b\\x9b2J\\u2028\\u2029\\u202e\\U000e0001"' in text
+    assert len(lines) == 6  # location, check, verdict, 3 payload lines
+
+
+def test_cli_error_message_is_escaped(capsys):
+    assert pix.main(["decode", STATIC[:-4] + "\x1b[2J"]) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err and "got \\x1b[2J" in err
+
+
 # ---- verify primitives: PKI helpers ----
 
 NOW = datetime(2026, 12, 23, 10, 30, tzinfo=UTC)

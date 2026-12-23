@@ -1263,7 +1263,7 @@ def test_cli_online_homolog_not_fetched(monkeypatch, capsys):
 def test_cli_online_network_error(monkeypatch, capsys):
     def boom(*a, **k): raise pix.PixError("connection refused", pix.EXIT_NETWORK)
     monkeypatch.setattr(pix, "fetch_jws", boom)
-    monkeypatch.setattr(pix, "load_trust_store", lambda: [])
+    monkeypatch.setattr(pix, "load_trust_store", lambda: make_pki().trust)
     assert pix.main(["decode", DYNAMIC]) == 3
     assert "error: connection refused" in capsys.readouterr().err
 
@@ -1275,6 +1275,60 @@ def test_cli_static_or_offline_never_touches_network(monkeypatch, capsys, args):
         monkeypatch.setattr(pix, n, boom)
     assert pix.main(["decode", *args, STATIC]) == 0
     assert pix.main(["decode", "--offline", DYNAMIC]) == 0
+
+
+PEM = serialization.Encoding.PEM
+
+
+def _only_cert_dir(monkeypatch, d: Path):
+    """Make `d` (no hashed *.0 links) the only CA source, like this NixOS host's /etc/ssl/certs."""
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("SSL_CERT_DIR", str(d))
+    monkeypatch.setattr(pix.ssl, "get_default_verify_paths",
+                        lambda: type("P", (), {"cafile": None, "capath": None})())
+
+
+def test_tls_context_trusts_exactly_the_x5c_trust_store(tmp_path, monkeypatch):
+    pki = make_pki(site_host="localhost")
+    (tmp_path / "ca-bundle.crt").write_bytes(pki.root.public_bytes(PEM))
+    _only_cert_dir(monkeypatch, tmp_path)
+    trust = pix.load_trust_store()
+    ctx = pix.tls_context(trust)
+    assert ctx.cert_store_stats()["x509_ca"] == len(trust) == 1
+    with tls_server(pki, {"/p": (200, {}, b"ok")}) as port:
+        assert pix.https_get(f"https://localhost:{port}/p", "x", context=ctx).body == b"ok"
+
+
+def test_tls_context_empty_trust_is_network_error():
+    with pytest.raises(pix.PixError) as e:
+        pix.tls_context([])
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+@contextlib.contextmanager
+def routed_to(port):
+    """Send every HTTPSConnection to 127.0.0.1:port while keeping its host name for SNI/verification."""
+    real = socket.create_connection
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(socket, "create_connection", lambda addr, *a, **k: real(("127.0.0.1", port), *a, **k))
+        yield
+
+
+def test_cli_online_end_to_end_over_local_tls(tmp_path, monkeypatch, capsys):
+    pki = make_pki()  # site cert for pix.example.com, signed by pki.root
+    routes = {"/cob/abc": (200, {"Content-Type": "application/jose"}, make_jws(pki, _good_payload())),
+              "/jwks": (200, {"Content-Type": "application/json"},
+                        json.dumps({"keys": [make_jwk(pki)]}).encode())}
+    (tmp_path / "ca-bundle.crt").write_bytes(pki.root.public_bytes(PEM))
+    _only_cert_dir(monkeypatch, tmp_path)
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
+    with tls_server(pki, routes) as port, routed_to(port):
+        rc = pix.main(["decode", "--json", code])
+    cap = capsys.readouterr()
+    assert rc == 0, cap.err
+    loc = json.loads(cap.out)["locations"][0]
+    assert loc["trusted"] and loc["payload"]["status"] == "ATIVA"
+    assert {c["status"] for c in loc["checks"] if c["name"] != "site-cert-registered"} == {"PASS"}
 
 
 def test_cli_composite_two_locations_in_order(monkeypatch, capsys):

@@ -369,6 +369,14 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
             conn.close()
 
 
+def tls_context(trust: list[x509.Certificate]) -> ssl.SSLContext:
+    """TLS context trusting exactly `trust`, so TLS and x5c share the same anchors."""
+    if not trust:
+        raise PixError("no trusted CA certificates found", EXIT_NETWORK)
+    pem = "".join(c.public_bytes(serialization.Encoding.PEM).decode("ascii") for c in trust)
+    return ssl.create_default_context(cadata=pem)
+
+
 def fetch_jws(location: str, params: dict[str, str] | None = None, **kw) -> "Response":
     validate_location(location)
     query = "?" + urllib.parse.urlencode(params) if params else ""
@@ -1033,18 +1041,19 @@ def _cmd_encode(args: argparse.Namespace) -> int:
 
 def _verify_locations(p: PixCode, args: argparse.Namespace) -> list[dict]:
     locations: list[dict] = []
-    trust = None
+    trust, ctx = None, None
     for loc, kind in [(u, k) for u, k in ((p.url, p.url and location_kind(p.url)), (p.rec_url, "rec")) if u]:
         host = check_host(loc, args.allow_homolog)
         report = Report([host])
         if host.status != "FAIL":
+            if trust is None:  # loaded only when something will be fetched
+                trust = load_trust_store()
+                ctx = tls_context(trust)
             params = None
             if kind == "cobv":
                 params = {k: v for k, v in (("codMun", args.cod_mun), ("DPP", args.dpp)) if v}
-            resp = fetch_jws(loc, params)
-            if trust is None:
-                trust = load_trust_store()
-            report = verify_dynamic(loc, resp, lambda jku: fetch_jwks(jku), trust,
+            resp = fetch_jws(loc, params, context=ctx)
+            report = verify_dynamic(loc, resp, lambda jku: fetch_jwks(jku, context=ctx), trust,
                                     datetime.now(UTC), qr_txid=p.txid)
             report.checks.insert(0, host)
         locations.append({"location": loc, "kind": kind,

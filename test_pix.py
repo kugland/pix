@@ -4,7 +4,10 @@
 # [tool.uv]
 # python-preference = "only-managed"
 # ///
+import io
+import json
 import shutil
+import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -179,6 +182,109 @@ def test_qrencode_missing(monkeypatch):
     monkeypatch.setenv("PATH", "")
     with pytest.raises(pix.PixError, match="qrencode not found"):
         pix.render_terminal(STATIC)
+
+
+def test_cli_encode_prints_code(capsys):
+    assert pix.main(["encode", "--key", "123e4567-e12b-12d1-a456-426655440000",
+                     "--name", "Fulano de Tal", "--city", "BRASILIA"]) == 0
+    assert capsys.readouterr().out.strip() == STATIC
+
+
+def test_cli_encode_key_url_exclusive(capsys):
+    assert pix.main(["encode", "--key", "k", "--url", "a.b/c", "--name", "N", "--city", "C"]) == 1
+    assert capsys.readouterr().err.startswith("error: ")
+
+
+@needs_qrencode
+def test_cli_encode_output_file(tmp_path, capsys):
+    out = tmp_path / "x.png"
+    assert pix.main(["encode", "--key", "k", "--name", "N", "--city", "C", "-o", str(out)]) == 0
+    assert pix.read_image(out) == capsys.readouterr().out.strip()
+
+
+@needs_qrencode
+def test_cli_encode_qr_prints_code_then_qr(capsys):
+    assert pix.main(["encode", "--key", "k", "--name", "N", "--city", "C", "--qr"]) == 0
+    out = capsys.readouterr().out
+    code = out.splitlines()[0]
+    assert code.startswith("000201") and ("\u2580" in out or "\u2584" in out)
+
+
+def test_cli_encode_bad_input(capsys):
+    assert pix.main(["encode", "--key", "k", "--name", "x" * 30, "--city", "C"]) == 1
+    assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_cli_decode_json(capsys):
+    assert pix.main(["decode", "--json", "--offline", COMPOSITE]) == 0
+    r = json.loads(capsys.readouterr().out)
+    assert r["kind"] == "composite" and r["fields"]["rec_url"].endswith("ac120002")
+    assert r["tlv"][-1] == {"id": "63", "value": "F2DA", "children": []}
+    assert r["locations"] == []
+
+
+def test_cli_decode_stdin_text(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO(STATIC + "\n"))
+    assert pix.main(["decode", "--offline"]) == 0
+    out = capsys.readouterr().out
+    assert "Fulano de Tal" in out and "static" in out
+
+
+def test_cli_decode_dash_reads_stdin(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO(STATIC + "\n"))
+    assert pix.main(["decode", "-"]) == 0
+    assert "Fulano de Tal" in capsys.readouterr().out
+
+
+def test_cli_decode_crc_error(capsys):
+    assert pix.main(["decode", STATIC[:-4] + "0000"]) == 1
+    assert "CRC mismatch" in capsys.readouterr().err
+
+
+def test_cli_decode_image_without_qr(tmp_path, capsys):
+    p = tmp_path / "blank.png"; Image.new("L", (64, 64), 255).save(p)
+    assert pix.main(["decode", "--image", str(p)]) == 1
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@needs_qrencode
+def test_cli_decode_image_non_pix(tmp_path, capsys):
+    p = tmp_path / "url.png"
+    subprocess.run(["qrencode", "-o", str(p), "https://example.com"], check=True)
+    assert pix.main(["decode", "--image", str(p)]) == 1
+    assert capsys.readouterr().err.startswith("error: ")
+
+
+@pytest.mark.parametrize("flag, value", [("--cod-mun", "123"), ("--cod-mun", "12345678"),
+                                         ("--cod-mun", "abcdefg"), ("--dpp", "2026-13-01"),
+                                         ("--dpp", "23/12/2026")])
+def test_cli_decode_rejects_bad_flag_values(flag, value, capsys):
+    assert pix.main(["decode", flag, value, STATIC]) == 1
+    assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_cli_decode_accepts_good_flag_values(capsys):
+    assert pix.main(["decode", "--offline", "--cod-mun", "5300108", "--dpp", "2026-12-23",
+                     "--allow-homolog", STATIC]) == 0
+
+
+def test_cli_usage_error_is_exit_1_and_help_is_0(capsys):
+    assert pix.main(["bogus"]) == 1
+    assert capsys.readouterr().err.startswith("error: ")
+    with pytest.raises(SystemExit) as e:
+        pix.main(["--help"])
+    assert e.value.code == 0
+
+
+def test_cli_unexpected_exception_has_no_traceback(monkeypatch, capsys):
+    def boom(s):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(pix.PixCode, "from_string", staticmethod(boom))
+    assert pix.main(["decode", STATIC]) == 1
+    err = capsys.readouterr().err
+    assert err.strip() == "error: RuntimeError: kaboom" and "Traceback" not in err
+    with pytest.raises(RuntimeError):
+        pix.main(["--debug", "decode", STATIC])
 
 
 if __name__ == "__main__":

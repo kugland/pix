@@ -8,10 +8,14 @@
 """Encode and decode Brazilian Pix BR Codes."""
 from __future__ import annotations
 
+import argparse
+import json
 import re
 import subprocess
+import sys
 import unicodedata
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
@@ -295,3 +299,150 @@ def read_image(path: Path) -> str:
 # ---- verify ----
 
 # ---- cli ----
+
+
+def _field_dict(f: Field) -> dict:
+    return {"id": f.id, "value": f.value, "children": [_field_dict(c) for c in f.children]}
+
+
+def decode_result(code: str, locations: list[dict]) -> dict:
+    """Build the decode result shared by the text and JSON formatters."""
+    p = PixCode.from_string(code)
+    return {
+        "code": code.strip(),
+        "kind": p.kind,
+        "fields": {
+            "name": p.name, "city": p.city, "key": p.key, "url": p.url, "rec_url": p.rec_url,
+            "amount": None if p.amount is None else str(p.amount),
+            "txid": p.txid, "info": p.info, "fss": p.fss, "cep": p.cep,
+        },
+        "tlv": [_field_dict(f) for f in p.raw_fields],
+        "locations": locations,
+    }
+
+
+def _format_tlv(nodes: list[dict], depth: int = 1) -> list[str]:
+    lines: list[str] = []
+    for n in nodes:
+        lines.append(f"{'  ' * depth}{n['id']}: {n['value'] if not n['children'] else ''}".rstrip())
+        lines.extend(_format_tlv(n["children"], depth + 1))
+    return lines
+
+
+def _format_location(loc: dict) -> list[str]:
+    """Per-location section; extended when network verification is added."""
+    return [f"location: {loc['location']} ({loc['kind']})"]
+
+
+def format_text(result: dict) -> str:
+    lines = [f"kind: {result['kind']}"]
+    lines += [f"{k}: {v}" for k, v in result["fields"].items() if v not in (None, "")]
+    lines.append("tlv:")
+    lines += _format_tlv(result["tlv"])
+    for loc in result["locations"]:
+        lines += _format_location(loc)
+    return "\n".join(lines)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        raise PixError(message, EXIT_INPUT)
+
+
+def _cod_mun(value: str) -> str:
+    if not re.fullmatch(r"[0-9]{7}", value):
+        raise argparse.ArgumentTypeError("must be exactly 7 digits")
+    return value
+
+
+def _iso_date(value: str) -> str:
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a date as YYYY-MM-DD") from None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise argparse.ArgumentTypeError("must be a date as YYYY-MM-DD")
+    return value
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = _Parser(prog="pix.py", description="Encode and decode Brazilian Pix BR Codes.")
+    ap.add_argument("--debug", action="store_true", help="show tracebacks")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    enc = sub.add_parser("encode", help="build a BR Code")
+    g = enc.add_mutually_exclusive_group(required=True)
+    g.add_argument("--key", help="Pix key (static code)")
+    g.add_argument("--url", metavar="LOCATION", help="payload location without scheme (dynamic code)")
+    enc.add_argument("--name", required=True)
+    enc.add_argument("--city", required=True)
+    enc.add_argument("--amount", type=parse_amount_arg, metavar="12.34")
+    enc.add_argument("--txid")
+    enc.add_argument("--info")
+    enc.add_argument("--fss", metavar="ISPB")
+    enc.add_argument("--cep")
+    enc.add_argument("--qr", action="store_true", help="also render the QR code in the terminal")
+    enc.add_argument("-o", dest="output", metavar="FILE.png|FILE.svg", type=Path)
+
+    dec = sub.add_parser("decode", help="parse a BR Code")
+    dec.add_argument("code", nargs="?", metavar="CODE", help="BR Code, or - for stdin")
+    dec.add_argument("--image", type=Path, metavar="FILE")
+    dec.add_argument("--json", action="store_true")
+    dec.add_argument("--offline", action="store_true")
+    dec.add_argument("--cod-mun", type=_cod_mun, metavar="NNNNNNN")
+    dec.add_argument("--dpp", type=_iso_date, metavar="YYYY-MM-DD")
+    dec.add_argument("--allow-homolog", action="store_true")
+    return ap
+
+
+def parse_amount_arg(text: str) -> Decimal:
+    try:
+        return parse_amount(text)
+    except PixError as e:
+        raise argparse.ArgumentTypeError(e.message) from None
+
+
+def _cmd_encode(args: argparse.Namespace) -> int:
+    code = PixCode(name=args.name, city=args.city, key=args.key, url=args.url, amount=args.amount,
+                   txid=args.txid if args.txid is not None else "***",
+                   info=args.info, fss=args.fss, cep=args.cep).encode()
+    print(code)
+    if args.qr:
+        print(render_terminal(code), end="")
+    if args.output:
+        write_image(code, args.output)
+    return EXIT_OK
+
+
+def _cmd_decode(args: argparse.Namespace) -> int:
+    if args.image:
+        code = read_image(args.image)
+    elif args.code and args.code != "-":
+        code = args.code
+    else:
+        code = sys.stdin.read()
+    if not code.strip():
+        raise PixError("no BR Code given")
+    result = decode_result(code, [])
+    print(json.dumps(result, indent=2, ensure_ascii=False) if args.json else format_text(result))
+    return EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    debug = "--debug" in (sys.argv[1:] if argv is None else argv)
+    try:
+        args = _build_parser().parse_args(argv)
+        debug = args.debug
+        return _cmd_encode(args) if args.command == "encode" else _cmd_decode(args)
+    except PixError as e:
+        print(f"error: {e.message}", file=sys.stderr)
+        return e.exit_code
+    except Exception as e:
+        if debug:
+            raise
+        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        return EXIT_INPUT
+
+
+if __name__ == "__main__":
+    sys.exit(main())

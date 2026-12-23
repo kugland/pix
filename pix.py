@@ -72,6 +72,7 @@ class Field:
     id: str
     value: str
     children: tuple["Field", ...] = ()
+    length: int = field(default=-1, compare=False)  # declared length (bytes in fallback mode); -1 = len(value)
 
 
 def tlv(id: str, value: str) -> str:
@@ -103,7 +104,7 @@ def _parse(s: str, top: bool, by_bytes: bool) -> list[Field]:
             except UnicodeDecodeError:
                 raise PixError(f"malformed TLV: field {fid} splits a UTF-8 character") from None
         children = tuple(_parse(value, False, by_bytes)) if top and fid in TEMPLATE_IDS else ()
-        fields.append(Field(fid, value, children))
+        fields.append(Field(fid, value, children, length))
         pos = end
     return fields
 
@@ -978,8 +979,73 @@ def printable(text: object) -> str:
                    for c in str(text))
 
 
-def _field_dict(f: Field) -> dict:
-    return {"id": f.id, "value": f.value, "children": [_field_dict(c) for c in f.children]}
+_TAG_NAMES = {
+    "00": "Payload Format Indicator", "01": "Point of Initiation Method",
+    "52": "Merchant Category Code", "53": "Transaction Currency", "54": "Transaction Amount",
+    "55": "Tip or Convenience Indicator", "56": "Value of Convenience Fee Fixed",
+    "57": "Value of Convenience Fee Percentage", "58": "Country Code", "59": "Merchant Name",
+    "60": "Merchant City", "61": "Postal Code", "62": "Additional Data Field Template",
+    "63": "CRC16", "64": "Merchant Information - Language Template",
+}
+# Readable name, then the Pix manual's own field name in parentheses.
+_PIX_ACCOUNT_NAMES = {"01": "Pix key (chave)", "02": "Additional information (infoAdicional)",
+                      "03": "Withdrawal facilitator ISPB (fss)", "25": "Payload location (URL)"}
+_PIX_REC_NAMES = {"25": "Recurrence location (URL)"}
+_ADDITIONAL_DATA_NAMES = {
+    "01": "Bill Number", "02": "Mobile Number", "03": "Store Label", "04": "Loyalty Number",
+    "05": "Reference Label (txid)", "06": "Customer Label", "07": "Terminal Label",
+    "08": "Purpose of Transaction", "09": "Additional Consumer Data Request",
+}
+
+
+def _is_pix_template(f: Field) -> bool:
+    return bool(f.children) and f.children[0].id == "00" and f.children[0].value.lower() == PIX_GUI
+
+
+def tag_name(f: Field, parent: Field | None = None) -> str:
+    """Human-readable EMV MPM / BR Code name of field `f` (inside `parent`, if nested)."""
+    n = int(f.id)
+    if parent is None:
+        if f.id in _TAG_NAMES:
+            return _TAG_NAMES[f.id]
+        pix = " - Pix" if _is_pix_template(f) else ""
+        if 2 <= n <= 51:
+            return "Merchant Account Information" + pix
+        if 80 <= n <= 99:
+            return "Unreserved Templates" + (pix and " - Pix Automatico")
+        return "RFU for EMVCo" if 65 <= n <= 79 else "Unknown"
+    if parent.id == "62":
+        return _ADDITIONAL_DATA_NAMES.get(f.id) or (
+            "RFU for EMVCo" if n < 50 else "Payment System Specific Template")
+    if f.id == "00":
+        return "Globally Unique Identifier (GUI)"
+    account = int(parent.id) <= 51
+    if _is_pix_template(parent):
+        name = (_PIX_ACCOUNT_NAMES if account else _PIX_REC_NAMES).get(f.id)
+        if name:
+            return name
+    return "Payment network specific" if account else "Context specific data"
+
+
+def _field_dict(f: Field, parent: Field | None = None) -> dict:
+    return {"id": f.id, "name": tag_name(f, parent), "length": f.length if f.length >= 0 else len(f.value),
+            "value": f.value, "children": [_field_dict(c, f) for c in f.children]}
+
+
+def _friendly_value(fid: str, value: str) -> str:
+    """Display form of a top-level field value (text output only; JSON keeps the raw value)."""
+    match fid:
+        case "01":
+            return {"11": "Reusable (11)", "12": "Single use (12)"}.get(value, value)
+        case "53" if value == "986":
+            return "BRL (Real Brasileiro)"
+        case "54":
+            return f"R$ {value}"
+        case "58" if value == "BR":
+            return "Brasil"
+        case "61" if len(value) == 8 and value.isdigit():
+            return f"{value[:5]}-{value[5:]}"
+    return value
 
 
 def decode_result(code: str, p: PixCode, locations: list[dict]) -> dict:
@@ -1000,8 +1066,11 @@ def decode_result(code: str, p: PixCode, locations: list[dict]) -> dict:
 def _format_tlv(nodes: list[dict], depth: int = 1) -> list[str]:
     lines: list[str] = []
     for n in nodes:
-        value = printable(n["value"]) if not n["children"] else ""
-        lines.append(f"{'  ' * depth}{printable(n['id'])}: {value}".rstrip())
+        line = f"{'  ' * depth}{printable(n['id'])} {n['name']} ({n['length']})"
+        if not n["children"]:
+            value = _friendly_value(n["id"], n["value"]) if depth == 1 else n["value"]
+            line = f"{line}: {printable(value)}".rstrip()
+        lines.append(line)
         lines.extend(_format_tlv(n["children"], depth + 1))
     return lines
 

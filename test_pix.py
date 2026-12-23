@@ -301,8 +301,74 @@ def test_cli_decode_json(capsys):
     assert pix.main(["decode", "--json", "--offline", COMPOSITE]) == 0
     r = json.loads(capsys.readouterr().out)
     assert r["kind"] == "composite" and r["fields"]["rec_url"].endswith("ac120002")
-    assert r["tlv"][-1] == {"id": "63", "value": "F2DA", "children": []}
+    assert r["tlv"][-1] == {"id": "63", "name": "CRC16", "length": 4, "value": "F2DA", "children": []}
+    assert r["tlv"][-2]["name"] == "Unreserved Templates - Pix Automatico"
+    assert r["tlv"][-2]["children"][1] == {"id": "25", "name": "Recurrence location (URL)", "length": 52,
+                                           "value": "pix.example.com/rec/2353c790eefb11eaadc10242ac120002",
+                                           "children": []}
     assert r["locations"] == []
+
+
+def _tlv_section(out: str) -> list[str]:
+    lines = out.splitlines()
+    start = lines.index("tlv:") + 1
+    return lines[start:start + next((i for i, ln in enumerate(lines[start:]) if not ln.startswith("  ")),
+                                    len(lines) - start)]
+
+
+def test_cli_text_tlv_has_names_lengths_and_friendly_values(capsys):
+    t = pix.tlv
+    body = (t("00", "01") + t("26", t("00", "br.gov.bcb.pix") + t("01", "123e4567-e12b-12d1-a456-426655440000")
+                              + t("02", "FLEXPAG*TEST") + t("03", "12345678"))
+            + t("52", "0000") + t("53", "986") + t("54", "582.50") + t("58", "BR") + t("59", "RGE")
+            + t("60", "SAO LEOPOLDO") + t("61", "93010000") + t("62", t("05", "ABC123")) + "6304")
+    code = body + pix.crc16(body)
+    assert pix.main(["decode", "--offline", code]) == 0
+    assert _tlv_section(capsys.readouterr().out) == [
+        "  00 Payload Format Indicator (2): 01",
+        "  26 Merchant Account Information - Pix (86)",
+        "    00 Globally Unique Identifier (GUI) (14): br.gov.bcb.pix",
+        "    01 Pix key (chave) (36): 123e4567-e12b-12d1-a456-426655440000",
+        "    02 Additional information (infoAdicional) (12): FLEXPAG*TEST",
+        "    03 Withdrawal facilitator ISPB (fss) (8): 12345678",
+        "  52 Merchant Category Code (4): 0000",
+        "  53 Transaction Currency (3): BRL (Real Brasileiro)",
+        "  54 Transaction Amount (6): R$ 582.50",
+        "  58 Country Code (2): Brasil",
+        "  59 Merchant Name (3): RGE",
+        "  60 Merchant City (12): SAO LEOPOLDO",
+        "  61 Postal Code (8): 93010-000",
+        "  62 Additional Data Field Template (10)",
+        "    05 Reference Label (txid) (6): ABC123",
+        f"  63 CRC16 (4): {code[-4:]}",
+    ]
+
+
+def test_cli_text_tlv_names_dynamic_and_unknown_tags(capsys):
+    t = pix.tlv
+    body = (t("00", "01") + t("01", "12") + t("26", t("00", "br.gov.bcb.pix") + t("25", "h.example.com/cob/x"))
+            + t("27", t("00", "com.example") + t("01", "x"))
+            + t("52", "0000") + t("53", "986") + t("58", "BR") + t("59", "N") + t("60", "C")
+            + t("62", t("05", "***") + t("50", "zz")) + t("65", "r") + t("99", "u") + "6304")
+    assert pix.main(["decode", "--offline", body + pix.crc16(body)]) == 0
+    tlv = _tlv_section(capsys.readouterr().out)
+    for line in ["  01 Point of Initiation Method (2): Single use (12)",
+                 "    25 Payload location (URL) (19): h.example.com/cob/x",
+                 "  27 Merchant Account Information (20)",
+                 "    00 Globally Unique Identifier (GUI) (11): com.example",
+                 "    01 Payment network specific (1): x",
+                 "    50 Payment System Specific Template (2): zz",
+                 "  65 RFU for EMVCo (1): r",
+                 "  99 Unreserved Templates (1): u"]:
+        assert line in tlv
+
+
+def test_cli_text_tlv_length_is_the_declared_byte_length(capsys):
+    t = pix.tlv
+    body = (t("00", "01") + t("26", t("00", "br.gov.bcb.pix") + t("01", "k")) + t("52", "0000")
+            + t("53", "986") + t("58", "BR") + "5905Jos\u00e9" + t("60", "C") + t("62", t("05", "***")) + "6304")
+    assert pix.main(["decode", "--offline", body + pix.crc16(body)]) == 0
+    assert "  59 Merchant Name (5): Jos\u00e9" in _tlv_section(capsys.readouterr().out)
 
 
 def test_cli_decode_stdin_text(monkeypatch, capsys):
@@ -452,7 +518,7 @@ def test_cli_text_output_cannot_forge_lines_or_reach_the_terminal(capsys):
     assert not any(ln.startswith(("location:", "  [PASS] signature", "  Signature verified")) for ln in lines)
     assert "\x1b" not in out and "\u009b" not in out
     assert "city: SP\\nlocation: pix.bank.com" in out and "name: N\\x1b[2J\\x9b31m" in out
-    assert "\n  60: SP\\nlocation:" in out  # TLV tree escaped too
+    assert "\n  60 Merchant City (99): SP\\nlocation:" in out  # TLV tree escaped too
 
 
 def test_cli_json_output_is_ascii_so_controls_cannot_reach_the_terminal(capsys):

@@ -363,6 +363,40 @@ def test_cli_text_tlv_names_dynamic_and_unknown_tags(capsys):
         assert line in tlv
 
 
+def _code_with_64(lang_template: str) -> str:
+    t = pix.tlv
+    body = (t("00", "01") + t("26", t("00", "br.gov.bcb.pix") + t("01", "k")) + t("52", "0000")
+            + t("53", "986") + t("58", "BR") + t("59", "N") + t("60", "C") + t("62", t("05", "***"))
+            + t("64", lang_template) + "6304")
+    return body + pix.crc16(body)
+
+
+def test_cli_text_tlv_language_template_subfields(capsys):
+    t = pix.tlv
+    code = _code_with_64(t("00", "PT") + t("01", "Fulano Ltda") + t("02", "Brasilia") + t("03", "x"))
+    assert pix.main(["decode", "--offline", code]) == 0
+    assert _tlv_section(capsys.readouterr().out)[-6:-1] == [
+        "  64 Merchant Information - Language Template (38)",
+        "    00 Language Preference (2): PT",
+        "    01 Merchant Name - Alternate Language (11): Fulano Ltda",
+        "    02 Merchant City - Alternate Language (8): Brasilia",
+        "    03 RFU for EMVCo (1): x",
+    ]
+
+
+def test_language_template_is_never_the_pix_merchant_account():
+    t = pix.tlv
+    body = (t("00", "01") + t("52", "0000") + t("53", "986") + t("58", "BR") + t("59", "N") + t("60", "C")
+            + t("62", t("05", "***")) + t("64", t("00", "br.gov.bcb.pix") + t("01", "k")) + "6304")
+    with pytest.raises(pix.PixError, match="no merchant account template"):
+        pix.PixCode.from_string(body + pix.crc16(body))
+
+
+def test_malformed_language_template_is_a_decode_error(capsys):
+    assert pix.main(["decode", "--offline", _code_with_64("00XX")]) == 1
+    assert capsys.readouterr().err.startswith("error: malformed TLV")
+
+
 def test_cli_text_tlv_length_is_the_declared_byte_length(capsys):
     t = pix.tlv
     body = (t("00", "01") + t("26", t("00", "br.gov.bcb.pix") + t("01", "k")) + t("52", "0000")

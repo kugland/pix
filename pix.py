@@ -44,7 +44,8 @@ from PIL import Image
 
 EXIT_OK, EXIT_INPUT, EXIT_SECURITY, EXIT_NETWORK = 0, 1, 2, 3
 PIX_GUI = "br.gov.bcb.pix"
-TEMPLATE_IDS = frozenset([str(i) for i in range(26, 52)] + ["62", "80"])
+MERCHANT_ACCOUNT_IDS = frozenset(str(i) for i in range(26, 52))
+TEMPLATE_IDS = MERCHANT_ACCOUNT_IDS | {"62", "64", "80"}
 
 
 class PixError(Exception):
@@ -217,7 +218,7 @@ class PixCode:
             raise PixError("payload format indicator (00) must be 01")
         if "01" in top and top["01"].value not in ("11", "12"):
             raise PixError(f"point of initiation method (01) must be 11 or 12, got {top['01'].value!r}")
-        tmpl = next((f for f in fields if f.id in TEMPLATE_IDS - {"62", "80"}
+        tmpl = next((f for f in fields if f.id in MERCHANT_ACCOUNT_IDS
                      and any(c.id == "00" and c.value == PIX_GUI for c in f.children)), None)
         if tmpl is None:
             raise PixError(f"no merchant account template (26-51) with GUI {PIX_GUI}")
@@ -991,6 +992,8 @@ _TAG_NAMES = {
 _PIX_ACCOUNT_NAMES = {"01": "Pix key (chave)", "02": "Additional information (infoAdicional)",
                       "03": "Withdrawal facilitator ISPB (fss)", "25": "Payload location (URL)"}
 _PIX_REC_NAMES = {"25": "Recurrence location (URL)"}
+_LANGUAGE_TEMPLATE_NAMES = {"00": "Language Preference", "01": "Merchant Name - Alternate Language",
+                            "02": "Merchant City - Alternate Language"}
 _ADDITIONAL_DATA_NAMES = {
     "01": "Bill Number", "02": "Mobile Number", "03": "Store Label", "04": "Loyalty Number",
     "05": "Reference Label (txid)", "06": "Customer Label", "07": "Terminal Label",
@@ -1017,6 +1020,8 @@ def tag_name(f: Field, parent: Field | None = None) -> str:
     if parent.id == "62":
         return _ADDITIONAL_DATA_NAMES.get(f.id) or (
             "RFU for EMVCo" if n < 50 else "Payment System Specific Template")
+    if parent.id == "64":
+        return _LANGUAGE_TEMPLATE_NAMES.get(f.id, "RFU for EMVCo")
     if f.id == "00":
         return "Globally Unique Identifier (GUI)"
     account = int(parent.id) <= 51

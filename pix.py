@@ -320,8 +320,8 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
     def fail(msg: str):
         raise PixError(msg, EXIT_NETWORK)
 
-    if _has_ctl(url):
-        fail("refusing URL with whitespace or control characters")
+    if _has_ctl(url) or not url.isascii():
+        fail("refusing URL with whitespace, control or non-ASCII characters")
     try:
         parts = urllib.parse.urlsplit(url)
         port = parts.port
@@ -359,7 +359,7 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
         if len(body) > max_bytes:
             fail(f"response too large from {host}")
         return Response(body, resp.getheader("Content-Type") or "", chain, tls_version)
-    except (OSError, ssl.SSLError, TimeoutError, http.client.HTTPException) as e:
+    except (OSError, ssl.SSLError, TimeoutError, http.client.HTTPException, UnicodeError) as e:
         raise PixError(f"cannot fetch from {host}: {e}", EXIT_NETWORK) from e
     finally:
         if conn is not None:
@@ -694,8 +694,8 @@ def _jku_host_check(jku, location: str) -> None:
 
     if not isinstance(jku, str):
         fail("jku is not a string")
-    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in jku):
-        fail("jku contains whitespace or control characters")
+    if _has_ctl(jku) or not jku.isascii():
+        fail("jku contains whitespace, control or non-ASCII characters")
     try:
         parts = urllib.parse.urlsplit(jku)
         port = parts.port

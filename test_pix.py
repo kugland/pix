@@ -1103,11 +1103,19 @@ def test_https_get_enforces_tls12_minimum_without_lowering():
 @pytest.mark.parametrize("url", ["http://localhost/p", "ftp://localhost/p", "https://u:p@localhost/p",
                                  "https://u@localhost/p", "https://local host/p", "https://localhost/p\tq",
                                  "https://localhost/p\nq", " https://localhost/p", "https://localhost/\x7f",
-                                 "https://localhost/\x00", "localhost/p", "https:///p"])
+                                 "https://localhost/\x00", "localhost/p", "https:///p",
+                                 "https://localhost:1/\u00e9"])
 def test_https_get_rejects_bad_urls_before_connecting(url, monkeypatch):
     def boom(*a, **k):
         raise AssertionError("must not connect")
     monkeypatch.setattr(http.client, "HTTPSConnection", boom)
+    with pytest.raises(pix.PixError) as e:
+        pix.https_get(url, "x")
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+@pytest.mark.parametrize("url", ["https://" + "a" * 64 + ".example/x", "https://a..b/x"])
+def test_https_get_bad_idna_host_is_network_error(url):
     with pytest.raises(pix.PixError) as e:
         pix.https_get(url, "x")
     assert e.value.exit_code == pix.EXIT_NETWORK
@@ -1154,7 +1162,8 @@ def test_fetch_jws_validates_location(monkeypatch):
 
 @pytest.mark.parametrize("jku", [" https://pix.example.com/jwks", "https://pix.exa\tmple.com/jwks",
                                  "https://pix.example.com/jw\nks", "https://pix.example.com/jwks\x7f",
-                                 "https://pix.example.com/jwks "])
+                                 "https://pix.example.com/jwks ",
+                                 "https://pix.example.com/j\u00e9", "https://p\u00edx.example.com/jwks"])
 def test_verify_jku_host_rejects_whitespace_and_control(jku):
     pki = make_pki()
     resp = pix.Response(make_jws(pki, {}, jku=jku), "application/jose", [], "TLSv1.3")

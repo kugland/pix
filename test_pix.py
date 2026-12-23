@@ -455,6 +455,18 @@ def test_cli_text_output_cannot_forge_lines_or_reach_the_terminal(capsys):
     assert "\n  60: SP\\nlocation:" in out  # TLV tree escaped too
 
 
+def test_cli_json_output_is_ascii_so_controls_cannot_reach_the_terminal(capsys):
+    t = pix.tlv
+    name = "Jos\u00e9\u009b2K\u202e\u2028"  # accent, C1 CSI, bidi override, line separator
+    body = (t("00", "01") + t("26", t("00", "br.gov.bcb.pix") + t("01", "k")) + t("52", "0000")
+            + t("53", "986") + t("58", "BR") + t("59", name) + t("60", "SP")
+            + t("62", t("05", "***")) + "6304")
+    assert pix.main(["decode", "--json", "--offline", body + pix.crc16(body)]) == 0
+    out = capsys.readouterr().out
+    assert out.isascii()
+    assert json.loads(out)["fields"]["name"] == name  # still lossless JSON
+
+
 def test_format_location_escapes_untrusted_strings():
     loc = {"location": "h.example.com/x\n  [PASS] signature", "kind": "cob",
            "checks": [{"name": "site-cert-no-wildcard", "status": "FAIL",

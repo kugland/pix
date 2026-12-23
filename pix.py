@@ -1173,7 +1173,8 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         raise PixError("no BR Code given (pass CODE, '-', or --image)")
     p = PixCode.from_string(code)
     result = decode_result(code, p, [] if args.offline else _verify_locations(p, args))
-    print(json.dumps(result, indent=2, ensure_ascii=False) if args.json else format_text(result))
+    # ensure_ascii: untrusted strings may hold C1/bidi controls a terminal would act on.
+    print(json.dumps(result, indent=2, ensure_ascii=True) if args.json else format_text(result))
     return EXIT_SECURITY if any(
         c["status"] == "FAIL" for l in result["locations"] for c in l["checks"]) else EXIT_OK
 

@@ -4,6 +4,7 @@
 # [tool.uv]
 # python-preference = "only-managed"
 # ///
+import argparse
 import base64
 import contextlib
 import dataclasses
@@ -363,6 +364,73 @@ def test_cli_unexpected_exception_has_no_traceback(monkeypatch, capsys):
     assert err.strip() == "error: RuntimeError: kaboom" and "Traceback" not in err
     with pytest.raises(RuntimeError):
         pix.main(["--debug", "decode", STATIC])
+
+
+def test_cli_decode_help_mentions_ibge_and_exit_codes(capsys):
+    with pytest.raises(SystemExit) as e:
+        pix.main(["decode", "--help"])
+    assert e.value.code == 0
+    out = capsys.readouterr().out
+    assert "IBGE" in out and "/cobv/" in out and "--debug" in out
+    assert "exit codes:" in out and "3  network or TLS error" in out
+    assert "2  a security check failed" in out and "1  invalid input" in out
+
+
+def test_cli_every_option_and_subcommand_is_documented():
+    ap = pix._build_parser()
+    sub = next(a for a in ap._actions if isinstance(a, argparse._SubParsersAction))
+    assert set(sub.choices) == {"encode", "decode"}
+    for parser in (ap, *sub.choices.values()):
+        assert parser.description and "exit codes:" in parser.epilog
+        for action in parser._actions:
+            assert action.help, f"{parser.prog}: {action.option_strings or action.dest} has no help"
+
+
+@pytest.mark.parametrize("argv", [["--debug", "decode", STATIC], ["decode", "--debug", STATIC],
+                                  ["decode", STATIC, "--debug"]])
+def test_cli_debug_before_or_after_subcommand(argv, monkeypatch):
+    def boom(s):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(pix.PixCode, "from_string", staticmethod(boom))
+    with pytest.raises(RuntimeError):
+        pix.main(argv)
+
+
+def test_cli_debug_after_encode_subcommand(capsys):
+    assert pix.main(["encode", "--key", "k", "--name", "N", "--city", "C", "--debug"]) == 0
+
+
+class _TTY(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def test_cli_decode_without_code_on_a_tty_is_an_error(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", _TTY(STATIC))  # must not be read
+    assert pix.main(["decode"]) == 1
+    assert capsys.readouterr().err == "error: no BR Code given (pass CODE, '-', or --image)\n"
+
+
+def test_cli_decode_empty_code_does_not_read_stdin(monkeypatch, capsys):
+    monkeypatch.setattr("sys.stdin", io.StringIO(STATIC))
+    assert pix.main(["decode", ""]) == 1
+    assert capsys.readouterr().err == "error: no BR Code given (pass CODE, '-', or --image)\n"
+
+
+def test_cli_ctrl_c_exits_130(monkeypatch, capsys):
+    def interrupted(s):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(pix.PixCode, "from_string", staticmethod(interrupted))
+    assert pix.main(["decode", STATIC]) == 130
+    assert capsys.readouterr() == ("", "interrupted\n")
+
+
+def test_cli_encode_bad_output_suffix_prints_nothing(tmp_path, capsys):
+    assert pix.main(["encode", "--key", "k", "--name", "N", "--city", "C", "--qr",
+                     "-o", str(tmp_path / "x.jpg")]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and "unsupported image type '.jpg'" in cap.err
+    assert not (tmp_path / "x.jpg").exists()
 
 
 def _forged_city_code() -> str:

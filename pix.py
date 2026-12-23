@@ -314,11 +314,16 @@ def render_terminal(code: str) -> str:
     return _qrencode(code, "-t", "ANSIUTF8", "-o", "-")
 
 
-def write_image(code: str, path: Path) -> None:
+def image_type(path: Path) -> str:
+    """qrencode output type for `path`, from its suffix."""
     kind = {".png": "PNG", ".svg": "SVG"}.get(path.suffix.lower())
     if kind is None:
         raise PixError(f"unsupported image type {path.suffix!r} (use .png or .svg)")
-    _qrencode(code, "-t", kind, "-o", str(path))
+    return kind
+
+
+def write_image(code: str, path: Path) -> None:
+    _qrencode(code, "-t", image_type(path), "-o", str(path))
 
 
 def read_image(path: Path) -> str:
@@ -1037,33 +1042,61 @@ def _iso_date(value: str) -> str:
     return value
 
 
+_EXIT_CODES = """\
+exit codes:
+  0  success: all security checks passed, or nothing was fetched
+  1  invalid input: bad arguments, malformed code, CRC mismatch
+  2  a security check failed; the payload, if any, is shown as UNTRUSTED
+  3  network or TLS error"""
+_DEBUG_HELP = "show tracebacks for unexpected errors"
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    ap = _Parser(prog="pix.py", description="Encode and decode Brazilian Pix BR Codes.")
-    ap.add_argument("--debug", action="store_true", help="show tracebacks")
-    sub = ap.add_subparsers(dest="command", required=True)
+    common = dict(epilog=_EXIT_CODES, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = _Parser(prog="pix.py", description="Encode and decode Brazilian Pix BR Codes.", **common)
+    ap.add_argument("--debug", action="store_true", help=_DEBUG_HELP)
+    # Also accepted after the subcommand; SUPPRESS keeps the subparser from resetting it to False.
+    debug = _Parser(add_help=False)
+    debug.add_argument("--debug", action="store_true", default=argparse.SUPPRESS, help=_DEBUG_HELP)
+    sub = ap.add_subparsers(dest="command", required=True, metavar="COMMAND", title="commands",
+                            help="run 'pix.py COMMAND --help' for its options")
 
-    enc = sub.add_parser("encode", help="build a BR Code")
+    enc = sub.add_parser("encode", parents=[debug], help="build a BR Code", **common, description=(
+        "Build a static (--key) or dynamic (--url) Pix BR Code and print it to stdout."))
     g = enc.add_mutually_exclusive_group(required=True)
-    g.add_argument("--key", help="Pix key (static code)")
-    g.add_argument("--url", metavar="LOCATION", help="payload location without scheme (dynamic code)")
-    enc.add_argument("--name", required=True)
-    enc.add_argument("--city", required=True)
-    enc.add_argument("--amount", type=parse_amount_arg, metavar="12.34")
-    enc.add_argument("--txid")
-    enc.add_argument("--info")
-    enc.add_argument("--fss", metavar="ISPB")
-    enc.add_argument("--cep")
-    enc.add_argument("--qr", action="store_true", help="also render the QR code in the terminal")
-    enc.add_argument("-o", dest="output", metavar="FILE.png|FILE.svg", type=Path)
+    g.add_argument("--key", help="Pix key (CPF/CNPJ, phone, e-mail or random key): static code")
+    g.add_argument("--url", metavar="LOCATION",
+                   help="payload location without https://, at most 77 characters: dynamic code")
+    enc.add_argument("--name", required=True,
+                     help="receiver name, 1-25 characters; accents are transliterated to ASCII")
+    enc.add_argument("--city", required=True,
+                     help="receiver city, 1-15 characters; accents are transliterated to ASCII")
+    enc.add_argument("--amount", type=parse_amount_arg, metavar="12.34",
+                     help="amount, e.g. 12.34 or 12,34 (omit to let the payer choose)")
+    enc.add_argument("--txid", help="transaction id, 1-25 letters/digits (static codes only; default ***)")
+    enc.add_argument("--info", help="additional free-text information for the payer (static codes only)")
+    enc.add_argument("--fss", metavar="ISPB",
+                     help="8-digit ISPB of the withdrawal/change service provider (static codes only)")
+    enc.add_argument("--cep", help="receiver postal code (CEP), 8 digits")
+    enc.add_argument("--qr", action="store_true", help="also render the QR code in the terminal (needs qrencode)")
+    enc.add_argument("-o", dest="output", metavar="FILE.png|FILE.svg", type=Path,
+                     help="also write the QR code to an image file (needs qrencode)")
 
-    dec = sub.add_parser("decode", help="parse a BR Code")
-    dec.add_argument("code", nargs="?", metavar="CODE", help="BR Code, or - for stdin")
-    dec.add_argument("--image", type=Path, metavar="FILE")
-    dec.add_argument("--json", action="store_true")
-    dec.add_argument("--offline", action="store_true")
-    dec.add_argument("--cod-mun", type=_cod_mun, metavar="NNNNNNN")
-    dec.add_argument("--dpp", type=_iso_date, metavar="YYYY-MM-DD")
-    dec.add_argument("--allow-homolog", action="store_true")
+    dec = sub.add_parser("decode", parents=[debug], help="parse and verify a BR Code", **common, description=(
+        "Parse a BR Code from CODE, stdin or a QR image. For dynamic and composite\n"
+        "codes, fetch the payload over HTTPS and verify its signed JWS per the Banco\n"
+        "Central security manual (unless --offline)."))
+    dec.add_argument("code", nargs="?", metavar="CODE",
+                     help="BR Code; '-' (or nothing, with piped input) reads it from stdin")
+    dec.add_argument("--image", type=Path, metavar="FILE", help="read the BR Code from a QR code image")
+    dec.add_argument("--json", action="store_true", help="print one JSON object instead of text")
+    dec.add_argument("--offline", action="store_true", help="do not fetch/verify dynamic payloads")
+    dec.add_argument("--cod-mun", type=_cod_mun, metavar="NNNNNNN",
+                     help="payer's 7-digit IBGE municipality code, sent only to /cobv/ locations")
+    dec.add_argument("--dpp", type=_iso_date, metavar="YYYY-MM-DD",
+                     help="intended payment date YYYY-MM-DD, sent only to /cobv/ locations")
+    dec.add_argument("--allow-homolog", action="store_true",
+                     help="allow homologation hosts ending in -h (reported as WARN)")
     return ap
 
 
@@ -1075,6 +1108,8 @@ def parse_amount_arg(text: str) -> Decimal:
 
 
 def _cmd_encode(args: argparse.Namespace) -> int:
+    if args.output:
+        image_type(args.output)  # fail before printing anything
     code = PixCode(name=args.name, city=args.city, key=args.key, url=args.url, amount=args.amount,
                    txid=args.txid if args.txid is not None else "***",
                    info=args.info, fss=args.fss, cep=args.cep).encode()
@@ -1112,12 +1147,12 @@ def _verify_locations(p: PixCode, args: argparse.Namespace) -> list[dict]:
 def _cmd_decode(args: argparse.Namespace) -> int:
     if args.image:
         code = read_image(args.image)
-    elif args.code and args.code != "-":
-        code = args.code
-    else:
+    elif args.code == "-" or (args.code is None and sys.stdin is not None and not sys.stdin.isatty()):
         code = sys.stdin.read()
+    else:
+        code = args.code or ""
     if not code.strip():
-        raise PixError("no BR Code given")
+        raise PixError("no BR Code given (pass CODE, '-', or --image)")
     result = decode_result(code, [] if args.offline else _verify_locations(PixCode.from_string(code), args))
     print(json.dumps(result, indent=2, ensure_ascii=False) if args.json else format_text(result))
     return EXIT_SECURITY if any(
@@ -1133,6 +1168,9 @@ def main(argv: list[str] | None = None) -> int:
     except PixError as e:
         print(f"error: {printable(e.message)}", file=sys.stderr)
         return e.exit_code
+    except KeyboardInterrupt:
+        print("interrupted", file=sys.stderr)
+        return 130
     except Exception as e:
         if debug:
             raise

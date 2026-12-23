@@ -1783,6 +1783,19 @@ def _only_cert_dir(monkeypatch, d: Path):
                         lambda: type("P", (), {"cafile": None, "capath": None})())
 
 
+def test_load_trust_store_uses_the_fallback_bundle_only_without_system_cas(tmp_path, monkeypatch):
+    system, packaged = make_pki(), make_pki()
+    (tmp_path / "packaged.crt").write_bytes(packaged.root.public_bytes(PEM))
+    monkeypatch.setenv("PIX_FALLBACK_CA_FILE", str(tmp_path / "packaged.crt"))
+    empty = tmp_path / "empty"; empty.mkdir()
+    _only_cert_dir(monkeypatch, empty)
+    assert pix.load_trust_store() == [packaged.root]
+    full = tmp_path / "full"; full.mkdir()
+    (full / "ca.crt").write_bytes(system.root.public_bytes(PEM))
+    _only_cert_dir(monkeypatch, full)
+    assert pix.load_trust_store() == [system.root]
+
+
 def test_tls_context_trusts_exactly_the_x5c_trust_store(tmp_path, monkeypatch):
     pki = make_pki(site_host="localhost")
     (tmp_path / "ca-bundle.crt").write_bytes(pki.root.public_bytes(PEM))

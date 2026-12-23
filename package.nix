@@ -51,10 +51,11 @@ stdenvNoCC.mkDerivation {
     install -Dm755 pix.py $out/libexec/pix/pix.py
     # Replace the `uv run --script` shebang with the Nix-provided interpreter.
     sed -i '1c #!${python.interpreter}' $out/libexec/pix/pix.py
-    # SSL_CERT_FILE adds to (does not replace) the system CA paths pix reads.
+    # Not SSL_CERT_FILE: it would replace the system CA file. pix reads this bundle only
+    # when the system CA file/dir hold no certificates (e.g. macOS, or a bare container).
     makeWrapper $out/libexec/pix/pix.py $out/bin/pix \
       --prefix PATH : ${lib.makeBinPath [ qrencode ]} \
-      --set-default SSL_CERT_FILE ${caBundle}
+      --set-default PIX_FALLBACK_CA_FILE ${caBundle}
     runHook postInstall
   '';
 

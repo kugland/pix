@@ -1012,6 +1012,8 @@ def _read_certs(data: bytes) -> list[x509.Certificate]:
 
 
 def load_trust_store() -> list[x509.Certificate]:
+    """CAs from the CA file/dir Python's ssl uses (SSL_CERT_FILE/SSL_CERT_DIR or OpenSSL's
+    defaults). Only if those hold none, the PIX_FALLBACK_CA_FILE bundle (set by packaging)."""
     paths = ssl.get_default_verify_paths()
     files = [os.environ.get("SSL_CERT_FILE"), paths.cafile]
     dirs = [os.environ.get("SSL_CERT_DIR"), paths.capath]
@@ -1036,6 +1038,9 @@ def load_trust_store() -> list[x509.Certificate]:
             for p in sorted(Path(d).iterdir()):
                 if p.is_file():  # follows symlinks (hashed *.0 names)
                     add(p)
+    fallback = os.environ.get("PIX_FALLBACK_CA_FILE")
+    if not certs and fallback and Path(fallback).is_file():
+        add(Path(fallback))
     if not certs:
         raise PixError("no trusted CA certificates found", EXIT_NETWORK)
     return list(certs.values())

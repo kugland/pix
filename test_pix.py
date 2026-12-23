@@ -351,13 +351,17 @@ class PKI:
     alg: str
 
 
-def make_pki(alg="PS256", site_host="pix.example.com", ev=True, wildcard=False, sign_ca=False) -> PKI:
+def make_pki(alg="PS256", site_host="pix.example.com", ev=True, wildcard=False, sign_ca=False,
+             sign_bc=True, inter_eku=None, sign_eku=None, inter_ca=True) -> PKI:
     # Every call builds a fresh root (unique key + name) so two PKIs never trust each other.
     nonce = base64.b16encode((x509.random_serial_number() & (2**64 - 1)).to_bytes(8, "big")).decode()
     root_key, inter_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
     ca_bc = (x509.BasicConstraints(ca=True, path_length=None), True)
     root = _cert(_name(f"Test Root {nonce}"), None, root_key, root_key, [ca_bc, (_CA_KU, True)])
-    inter = _cert(_name(f"Test Inter {nonce}"), root, root_key, inter_key, [ca_bc, (_CA_KU, True)])
+    inter_exts = [(x509.BasicConstraints(ca=inter_ca, path_length=None), True), (_CA_KU, True)]
+    if inter_eku:
+        inter_exts.append((x509.ExtendedKeyUsage(inter_eku), False))
+    inter = _cert(_name(f"Test Inter {nonce}"), root, root_key, inter_key, inter_exts)
     site_key = ec.generate_private_key(ec.SECP256R1())
     san = x509.SubjectAlternativeName([x509.DNSName("*.example.com" if wildcard else site_host)])
     site_exts = [(san, False), (x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False),
@@ -368,7 +372,9 @@ def make_pki(alg="PS256", site_host="pix.example.com", ev=True, wildcard=False, 
     site_cert = _cert(_name(site_host), inter, inter_key, site_key, site_exts)
     sign_key = _sign_key_for(alg)
     sign_cert = _cert(_name(f"Signer {nonce}"), inter, inter_key, sign_key,
-                      [(x509.BasicConstraints(ca=sign_ca, path_length=None), True), (_DS_KU, True)])
+                      ([(x509.BasicConstraints(ca=sign_ca, path_length=None), True)] if sign_bc else [])
+                      + [(_DS_KU, True)]
+                      + ([(x509.ExtendedKeyUsage(sign_eku), False)] if sign_eku else []))
     der = lambda c: base64.b64encode(c.public_bytes(serialization.Encoding.DER)).decode()
     return PKI(root, inter, site_cert, site_key, sign_cert, sign_key, [root],
                [der(sign_cert), der(inter), der(root)], alg)
@@ -635,6 +641,34 @@ def test_verify_chain_rejects_ca_signing_cert():
     with pytest.raises(pix.CheckFailed) as e:
         pix.verify_chain(make_jwk(pki)["x5c"], pki.trust, NOW)
     assert e.value.name == "x5c-chain"
+
+
+def test_verify_chain_signing_cert_without_basic_constraints_ok():
+    pki = make_pki(sign_bc=False)
+    with pytest.raises(x509.ExtensionNotFound):
+        pki.sign_cert.extensions.get_extension_for_class(x509.BasicConstraints)
+    pix.verify_chain(make_jwk(pki)["x5c"], pki.trust, NOW)
+
+
+def test_verify_chain_eku_handling():
+    sa = [ExtendedKeyUsageOID.SERVER_AUTH]
+    for kw in ({"inter_eku": sa}, {"sign_eku": sa}, {"inter_eku": [ExtendedKeyUsageOID.CODE_SIGNING]}):
+        pki = make_pki(**kw)
+        pix.verify_chain(make_jwk(pki)["x5c"], pki.trust, NOW)
+    pki = make_pki(inter_eku=sa, inter_ca=False)  # intermediate not a CA: still rejected
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.verify_chain(make_jwk(pki)["x5c"], pki.trust, NOW)
+    assert e.value.name == "x5c-chain"
+    a, b = make_pki(inter_eku=sa), make_pki(inter_eku=sa)  # still must reach the trust store
+    with pytest.raises(pix.CheckFailed):
+        pix.verify_chain(make_jwk(a)["x5c"], b.trust, NOW)
+
+
+def test_parse_jws_deeply_nested_header():
+    deep = _b64u(b"[" * 100000 + b"]" * 100000)
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.parse_jws(f"{deep}.e30.c2ln".encode())
+    assert e.value.name == "jws-format"
 
 
 def test_select_jwk_rejects_small_rsa():

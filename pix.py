@@ -356,7 +356,7 @@ def parse_jws(data: bytes) -> tuple[dict, bytes, bytes, bytes]:
         raise CheckFailed("jws-format", "segment is not base64url") from None
     try:
         header = json.loads(raw_header)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise CheckFailed("jws-format", "header is not valid JSON") from None
     if not isinstance(header, dict):
         raise CheckFailed("jws-format", "header is not a JSON object")
@@ -479,8 +479,15 @@ def _require_digital_signature(policy, cert, ku) -> None:
 
 
 def _forbid_ca(policy, cert, bc) -> None:
-    if bc.ca:
+    if bc is not None and bc.ca:  # may_be_present passes None when the extension is absent
         raise ValueError("signing certificate must not be a CA")
+
+
+def _ca_policy() -> ExtensionPolicy:
+    # webpki_defaults_ca() requires an EKU on CAs; real PSPs sign under serverAuth-only
+    # intermediates, so accept any EKU (or none). BasicConstraints/KeyUsage rules stay.
+    return ExtensionPolicy.webpki_defaults_ca().may_be_present(
+        x509.ExtendedKeyUsage, Criticality.AGNOSTIC, None)
 
 
 def verify_chain(x5c: list[str], trust: list[x509.Certificate], now: datetime) -> None:
@@ -492,7 +499,7 @@ def verify_chain(x5c: list[str], trust: list[x509.Certificate], now: datetime) -
             x509.KeyUsage, Criticality.AGNOSTIC, _require_digital_signature
         ).may_be_present(x509.BasicConstraints, Criticality.AGNOSTIC, _forbid_ca)
         verifier = (PolicyBuilder().store(Store(trust)).time(now)
-                    .extension_policies(ee_policy=ee, ca_policy=ExtensionPolicy.webpki_defaults_ca())
+                    .extension_policies(ee_policy=ee, ca_policy=_ca_policy())
                     .build_client_verifier())
         verifier.verify(certs[0], certs[1:])
     except VerificationError as e:

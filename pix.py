@@ -21,6 +21,7 @@ import re
 import ssl
 import subprocess
 import sys
+import time
 import unicodedata
 import urllib.parse
 import warnings
@@ -344,8 +345,13 @@ def _has_ctl(text: str) -> bool:
     return any(ord(c) <= 0x20 or ord(c) == 0x7F for c in text)
 
 
+_READ_CHUNK = 64 * 1024
+
+
 def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
-              timeout: float = 10.0, max_bytes: int = 1 << 20) -> "Response":
+              timeout: float = 10.0, deadline: float = 30.0, max_bytes: int = 1 << 20) -> "Response":
+    """GET over verified TLS. `timeout` bounds each socket operation, `deadline` the whole fetch."""
+    give_up = time.monotonic() + deadline
     def fail(msg: str):
         raise PixError(msg, EXIT_NETWORK)
 
@@ -384,10 +390,19 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
         declared = resp.getheader("Content-Length")
         if declared is not None and declared.strip().isdigit() and int(declared) > max_bytes:
             fail(f"response too large from {host}")
-        body = resp.read(max_bytes + 1)
-        if len(body) > max_bytes:
-            fail(f"response too large from {host}")
-        return Response(body, resp.getheader("Content-Type") or "", chain, tls_version)
+        chunks: list[bytes] = []
+        size = 0
+        while True:  # each read1 is one socket read (<= timeout), so this ends by deadline + timeout
+            if time.monotonic() > give_up:
+                fail(f"timed out fetching from {host} (over {deadline:g} s)")
+            chunk = resp.read1(_READ_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_bytes:
+                fail(f"response too large from {host}")
+            chunks.append(chunk)
+        return Response(b"".join(chunks), resp.getheader("Content-Type") or "", chain, tls_version)
     except (OSError, ssl.SSLError, TimeoutError, http.client.HTTPException, UnicodeError) as e:
         raise PixError(f"cannot fetch from {host}: {e}", EXIT_NETWORK) from e
     finally:

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -1218,7 +1219,10 @@ def test_load_trust_store_env_and_empty(tmp_path, monkeypatch):
 def tls_server(pki, routes):
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            status, headers, body = routes.get(self.path, (404, {}, b""))
+            route = routes.get(self.path, (404, {}, b""))
+            if callable(route):  # custom behaviour, e.g. a slow body
+                return route(self)
+            status, headers, body = route
             self.send_response(status)
             for k, v in headers.items():
                 self.send_header(k, v)
@@ -1293,6 +1297,33 @@ def test_https_get_content_length_too_large_rejected_early():
         with pytest.raises(pix.PixError, match="large") as e:
             pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), max_bytes=10)
     assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_total_deadline_stops_a_slow_drip():
+    pki = make_pki(site_host="localhost")
+
+    def drip(handler):  # 1000 bytes, one every 50 ms: each read is fast, the whole body is not
+        handler.send_response(200)
+        handler.send_header("Content-Length", "1000")
+        handler.end_headers()
+        for _ in range(1000):
+            handler.wfile.write(b"x")
+            time.sleep(0.05)
+    with tls_server(pki, {"/p": drip}) as port:
+        start = time.monotonic()
+        with pytest.raises(pix.PixError, match="timed out") as e:
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), deadline=0.5)
+        assert time.monotonic() - start < 2
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_reads_body_in_chunks_up_to_the_cap():
+    pki = make_pki(site_host="localhost")
+    body = os.urandom(200_000)  # several 64 KiB reads
+    with tls_server(pki, {"/p": (200, {}, body)}) as port:
+        assert pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki)).body == body
+        with pytest.raises(pix.PixError, match="large"):
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), max_bytes=100_000)
 
 
 def test_https_get_missing_content_type_is_empty_and_query_sent():

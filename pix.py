@@ -9,18 +9,29 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import hashlib
+import hmac
 import json
 import re
 import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
 import zxingcpp
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+from cryptography.x509.verification import (
+    Criticality, ExtensionPolicy, PolicyBuilder, Store, VerificationError)
 from PIL import Image
 
 EXIT_OK, EXIT_INPUT, EXIT_SECURITY, EXIT_NETWORK = 0, 1, 2, 3
@@ -297,6 +308,211 @@ def read_image(path: Path) -> str:
 # ---- fetch ----
 
 # ---- verify ----
+
+class CheckFailed(Exception):
+    def __init__(self, name: str, detail: str):
+        super().__init__(f"{name}: {detail}")
+        self.name = name
+        self.detail = detail
+
+
+ALGS: dict[str, tuple[str, hashes.HashAlgorithm]] = {
+    f"{fam}{bits}": (fam, h())
+    for fam in ("RS", "PS", "ES")
+    for bits, h in (("256", hashes.SHA256), ("384", hashes.SHA384), ("512", hashes.SHA512))
+}
+_EC_CURVES = {"ES256": ("P-256", "secp256r1", 32), "ES384": ("P-384", "secp384r1", 48),
+              "ES512": ("P-521", "secp521r1", 66)}
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]*")
+
+
+def b64url_decode(s: str) -> bytes:
+    """Decode unpadded base64url; anything outside [A-Za-z0-9_-] (incl. '=') is rejected."""
+    if not isinstance(s, str) or not _B64URL_RE.fullmatch(s):
+        raise ValueError("not base64url")
+    try:
+        return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+    except binascii.Error as e:
+        raise ValueError(str(e)) from None
+
+
+def _b64url_encode(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def parse_jws(data: bytes) -> tuple[dict, bytes, bytes, bytes]:
+    try:
+        text = data.decode("ascii")
+    except (UnicodeDecodeError, AttributeError):
+        raise CheckFailed("jws-format", "not ASCII text") from None
+    parts = text.split(".")
+    if len(parts) != 3:
+        raise CheckFailed("jws-format", f"expected 3 segments, got {len(parts)}")
+    if not all(parts):
+        raise CheckFailed("jws-format", "empty segment")
+    try:
+        raw_header, payload, signature = (b64url_decode(p) for p in parts)
+    except ValueError:
+        raise CheckFailed("jws-format", "segment is not base64url") from None
+    try:
+        header = json.loads(raw_header)
+    except ValueError:
+        raise CheckFailed("jws-format", "header is not valid JSON") from None
+    if not isinstance(header, dict):
+        raise CheckFailed("jws-format", "header is not a JSON object")
+    return header, payload, signature, f"{parts[0]}.{parts[1]}".encode("ascii")
+
+
+def check_alg(header: dict) -> str:
+    alg = header.get("alg")
+    if not isinstance(alg, str) or alg not in ALGS:
+        raise CheckFailed("jws-alg", f"unsupported alg {alg!r}")
+    return alg
+
+
+def _nonempty_str(v) -> bool:
+    return isinstance(v, str) and bool(v)
+
+
+def check_header(header: dict) -> None:
+    for name in ("jku", "kid"):
+        if not _nonempty_str(header.get(name)):
+            raise CheckFailed("jws-header", f"missing {name}")
+    if not (_nonempty_str(header.get("x5t")) or _nonempty_str(header.get("x5t#S256"))):
+        raise CheckFailed("jws-header", "missing x5t / x5t#S256")
+
+
+_THUMBPRINTS = (("x5t", hashlib.sha1), ("x5t#S256", hashlib.sha256))  # noqa: S324 (x5t is SHA-1 by RFC 7515)
+
+
+def select_jwk(jwks: dict, header: dict, alg: str) -> dict:
+    def fail(detail):
+        raise CheckFailed("jwk-select", detail)
+
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list):
+        fail("JWK Set has no 'keys' array")
+    kid = header.get("kid")
+    matches = [k for k in keys if isinstance(k, dict) and k.get("kid") == kid]
+    if len(matches) != 1:
+        fail(f"expected exactly one key with kid {kid!r}, found {len(matches)}")
+    jwk = matches[0]
+    present = [n for n, _ in _THUMBPRINTS if n in header]
+    if not present:
+        fail("header has neither x5t nor x5t#S256")
+    for n in present:
+        if not (isinstance(header[n], str) and isinstance(jwk.get(n), str)
+                and hmac.compare_digest(header[n].encode(), jwk[n].encode())):
+            fail(f"JWK {n} does not match the header")
+    ops = jwk.get("key_ops")
+    if not isinstance(ops, list) or "verify" not in ops:
+        fail("key_ops does not contain 'verify'")
+    x5c = jwk.get("x5c")
+    if not isinstance(x5c, list) or not x5c or not all(isinstance(c, str) for c in x5c):
+        fail("JWK has no x5c certificate chain")
+    family = ALGS[alg][0]
+    kty = jwk.get("kty")
+    if kty != ("EC" if family == "ES" else "RSA"):
+        fail(f"kty {kty!r} does not fit alg {alg}")
+    if family == "ES" and jwk.get("crv") != _EC_CURVES[alg][0]:
+        fail(f"crv {jwk.get('crv')!r} does not fit alg {alg}")
+    try:
+        jwk_public_key(jwk)
+    except (ValueError, TypeError, KeyError):
+        fail("malformed key parameters")
+    return jwk
+
+
+def check_thumbprint(cert: x509.Certificate, header: dict) -> None:
+    der = cert.public_bytes(serialization.Encoding.DER)
+    checked = False
+    for name, h in _THUMBPRINTS:
+        if name not in header:
+            continue
+        checked = True
+        try:
+            expected = b64url_decode(header[name])
+        except ValueError:
+            raise CheckFailed("x5c-thumbprint", f"{name} is not base64url") from None
+        if not hmac.compare_digest(expected, h(der).digest()):
+            raise CheckFailed("x5c-thumbprint", f"{name} does not match x5c[0]")
+    if not checked:
+        raise CheckFailed("x5c-thumbprint", "header has neither x5t nor x5t#S256")
+
+
+def _b64url_int(s) -> int:
+    return int.from_bytes(b64url_decode(s), "big")
+
+
+def jwk_public_key(jwk: dict):
+    kty = jwk.get("kty")
+    if kty == "RSA":
+        return rsa.RSAPublicNumbers(_b64url_int(jwk["e"]), _b64url_int(jwk["n"])).public_key()
+    if kty == "EC":
+        curve = {"P-256": ec.SECP256R1, "P-384": ec.SECP384R1, "P-521": ec.SECP521R1}.get(jwk.get("crv"))
+        if curve is None:
+            raise ValueError(f"unsupported crv {jwk.get('crv')!r}")
+        return ec.EllipticCurvePublicNumbers(
+            _b64url_int(jwk["x"]), _b64url_int(jwk["y"]), curve()).public_key()
+    raise ValueError(f"unsupported kty {kty!r}")
+
+
+def check_jwk_matches_cert(jwk: dict, cert: x509.Certificate) -> None:
+    try:
+        jwk_spki = jwk_public_key(jwk).public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    except (ValueError, TypeError, KeyError):
+        raise CheckFailed("jwk-matches-cert", "malformed JWK key") from None
+    cert_spki = cert.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    if not hmac.compare_digest(jwk_spki, cert_spki):
+        raise CheckFailed("jwk-matches-cert", "JWK public key differs from x5c[0]")
+
+
+def _require_digital_signature(policy, cert, ku) -> None:
+    if not ku.digital_signature:
+        raise ValueError("KeyUsage lacks digitalSignature")
+
+
+def verify_chain(x5c: list[str], trust: list[x509.Certificate], now: datetime) -> None:
+    try:
+        if not isinstance(x5c, list) or not x5c:
+            raise ValueError("empty x5c")
+        certs = [x509.load_der_x509_certificate(base64.b64decode(c, validate=True)) for c in x5c]
+        ee = ExtensionPolicy.permit_all().require_present(
+            x509.KeyUsage, Criticality.AGNOSTIC, _require_digital_signature)
+        verifier = (PolicyBuilder().store(Store(trust)).time(now)
+                    .extension_policies(ee_policy=ee, ca_policy=ExtensionPolicy.webpki_defaults_ca())
+                    .build_client_verifier())
+        verifier.verify(certs[0], certs[1:])
+    except VerificationError as e:
+        raise CheckFailed("x5c-chain", str(e)) from None
+    except (ValueError, TypeError) as e:  # bad base64 / DER, empty trust store, ...
+        raise CheckFailed("x5c-chain", f"{type(e).__name__}: {e}") from None
+
+
+def verify_signature(alg: str, key, signing_input: bytes, signature: bytes) -> None:
+    family, h = ALGS[alg]
+    try:
+        if family == "ES":
+            if not isinstance(key, ec.EllipticCurvePublicKey):
+                raise CheckFailed("signature", f"{alg} needs an EC key")
+            _, curve_name, size = _EC_CURVES[alg]
+            if key.curve.name != curve_name:
+                raise CheckFailed("signature", f"key curve {key.curve.name} does not fit {alg}")
+            if len(signature) != 2 * size:
+                raise CheckFailed("signature", f"{alg} signature must be {2 * size} bytes")
+            der = encode_dss_signature(int.from_bytes(signature[:size], "big"),
+                                       int.from_bytes(signature[size:], "big"))
+            key.verify(der, signing_input, ec.ECDSA(h))
+        else:
+            if not isinstance(key, rsa.RSAPublicKey):
+                raise CheckFailed("signature", f"{alg} needs an RSA key")
+            pad = (padding.PKCS1v15() if family == "RS"
+                   else padding.PSS(padding.MGF1(h), salt_length=h.digest_size))
+            key.verify(signature, signing_input, pad, h)
+    except InvalidSignature:
+        raise CheckFailed("signature", "signature does not verify") from None
 
 # ---- cli ----
 

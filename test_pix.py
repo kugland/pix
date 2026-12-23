@@ -4,15 +4,26 @@
 # [tool.uv]
 # python-preference = "only-managed"
 # ///
+import base64
+import dataclasses
+import functools
+import hashlib
 import io
+import itertools
 import json
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -285,6 +296,336 @@ def test_cli_unexpected_exception_has_no_traceback(monkeypatch, capsys):
     assert err.strip() == "error: RuntimeError: kaboom" and "Traceback" not in err
     with pytest.raises(RuntimeError):
         pix.main(["--debug", "decode", STATIC])
+
+
+# ---- verify primitives: PKI helpers ----
+
+NOW = datetime(2026, 12, 23, 10, 30, tzinfo=UTC)
+_CURVES = {"ES256": ec.SECP256R1, "ES384": ec.SECP384R1, "ES512": ec.SECP521R1}
+_HASHES = {"256": hashes.SHA256, "384": hashes.SHA384, "512": hashes.SHA512}
+_slots = itertools.count()
+
+
+@functools.lru_cache
+def _rsa_key(slot):
+    return rsa.generate_private_key(65537, 2048)
+
+
+def _sign_key_for(alg):
+    if alg.startswith("ES"):
+        return ec.generate_private_key(_CURVES[alg]())  # cheap, always fresh
+    return _rsa_key(next(_slots) % 4)  # pool: consecutive make_pki() calls get distinct keys
+
+
+def _name(cn):
+    return x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, cn)])
+
+
+def _cert(subject, issuer_cert, issuer_key, key, exts):
+    issuer_name = issuer_cert.subject if issuer_cert else subject
+    b = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer_name)
+         .public_key(key.public_key()).serial_number(x509.random_serial_number())
+         .not_valid_before(datetime(2020, 1, 1)).not_valid_after(datetime(2099, 1, 1))
+         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False))
+    if issuer_cert:
+        b = b.add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()), False)
+    for ext, critical in exts:
+        b = b.add_extension(ext, critical)
+    return b.sign(issuer_key, hashes.SHA256())
+
+
+_CA_KU = x509.KeyUsage(False, False, False, False, False, True, True, False, False)
+_DS_KU = x509.KeyUsage(True, False, False, False, False, False, False, False, False)
+
+
+@dataclasses.dataclass
+class PKI:
+    root: x509.Certificate
+    inter: x509.Certificate
+    site_cert: x509.Certificate
+    site_key: object
+    sign_cert: x509.Certificate
+    sign_key: object
+    trust: list
+    x5c: list
+    alg: str
+
+
+def make_pki(alg="PS256", site_host="pix.example.com", ev=True, wildcard=False) -> PKI:
+    # Every call builds a fresh root (unique key + name) so two PKIs never trust each other.
+    nonce = base64.b16encode((x509.random_serial_number() & (2**64 - 1)).to_bytes(8, "big")).decode()
+    root_key, inter_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    ca_bc = (x509.BasicConstraints(ca=True, path_length=None), True)
+    root = _cert(_name(f"Test Root {nonce}"), None, root_key, root_key, [ca_bc, (_CA_KU, True)])
+    inter = _cert(_name(f"Test Inter {nonce}"), root, root_key, inter_key, [ca_bc, (_CA_KU, True)])
+    site_key = ec.generate_private_key(ec.SECP256R1())
+    san = x509.SubjectAlternativeName([x509.DNSName("*.example.com" if wildcard else site_host)])
+    site_exts = [(san, False), (x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False),
+                 (x509.BasicConstraints(ca=False, path_length=None), True)]
+    if ev:
+        pols = x509.CertificatePolicies([x509.PolicyInformation(x509.ObjectIdentifier("2.23.140.1.1"), None)])
+        site_exts.append((pols, False))
+    site_cert = _cert(_name(site_host), inter, inter_key, site_key, site_exts)
+    sign_key = _sign_key_for(alg)
+    sign_cert = _cert(_name(f"Signer {nonce}"), inter, inter_key, sign_key,
+                      [(x509.BasicConstraints(ca=False, path_length=None), True), (_DS_KU, True)])
+    der = lambda c: base64.b64encode(c.public_bytes(serialization.Encoding.DER)).decode()
+    return PKI(root, inter, site_cert, site_key, sign_cert, sign_key, [root],
+               [der(sign_cert), der(inter), der(root)], alg)
+
+
+def _b64u(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _int_b64u(n: int, size: int | None = None) -> str:
+    return _b64u(n.to_bytes(size or (n.bit_length() + 7) // 8, "big"))
+
+
+def make_jwk(pki, kid="k1") -> dict:
+    pub = pki.sign_cert.public_key()
+    jwk = {"kid": kid, "key_ops": ["verify"], "x5c": list(pki.x5c),
+           "x5t": _b64u(hashlib.sha1(pki.sign_cert.public_bytes(serialization.Encoding.DER)).digest())}
+    if isinstance(pub, rsa.RSAPublicKey):
+        n = pub.public_numbers()
+        jwk.update(kty="RSA", n=_int_b64u(n.n), e=_int_b64u(n.e))
+    else:
+        n, size = pub.public_numbers(), (pub.curve.key_size + 7) // 8
+        crv = {"secp256r1": "P-256", "secp384r1": "P-384", "secp521r1": "P-521"}[pub.curve.name]
+        jwk.update(kty="EC", crv=crv, x=_int_b64u(n.x, size), y=_int_b64u(n.y, size))
+    return jwk
+
+
+def make_jws(pki, payload: dict, alg="PS256", **header_overrides) -> bytes:
+    """Sign with `alg`; `alg_override` rewrites only the header's alg; None deletes a header key."""
+    header = {"alg": alg, "jku": "https://pix.example.com/jwks", "kid": "k1",
+              "x5t": make_jwk(pki)["x5t"]}
+    if "alg_override" in header_overrides:
+        header["alg"] = header_overrides.pop("alg_override")
+    header.update(header_overrides)
+    header = {k: v for k, v in header.items() if v is not None}
+    h = _HASHES[alg[2:]]()
+    signing_input = (_b64u(json.dumps(header).encode()) + "." + _b64u(json.dumps(payload).encode())).encode()
+    key = pki.sign_key
+    if alg.startswith("RS"):
+        sig = key.sign(signing_input, padding.PKCS1v15(), h)
+    elif alg.startswith("PS"):
+        sig = key.sign(signing_input, padding.PSS(padding.MGF1(h), h.digest_size), h)
+    else:
+        r, s = decode_dss_signature(key.sign(signing_input, ec.ECDSA(h)))
+        size = (key.curve.key_size + 7) // 8
+        sig = r.to_bytes(size, "big") + s.to_bytes(size, "big")
+    return signing_input + b"." + _b64u(sig).encode()
+
+
+# ---- verify primitives: tests ----
+
+@pytest.mark.parametrize("alg", ["PS256", "RS256", "ES256", "ES384"])
+def test_primitives_valid_chain(alg):
+    pki = make_pki(alg)
+    header, payload, sig, signing_input = pix.parse_jws(make_jws(pki, {"txid": "t"}, alg=alg))
+    assert pix.check_alg(header) == alg
+    pix.check_header(header)
+    jwk = pix.select_jwk({"keys": [make_jwk(pki)]}, header, alg)
+    cert = x509.load_der_x509_certificate(base64.b64decode(jwk["x5c"][0]))
+    pix.check_thumbprint(cert, header)
+    pix.check_jwk_matches_cert(jwk, cert)
+    pix.verify_chain(jwk["x5c"], pki.trust, NOW)
+    pix.verify_signature(alg, pix.jwk_public_key(jwk), signing_input, sig)
+    assert json.loads(payload) == {"txid": "t"}
+
+
+def test_primitives_es512_and_x5t_s256():
+    pki = make_pki("ES512")
+    der = pki.sign_cert.public_bytes(serialization.Encoding.DER)
+    s256 = _b64u(hashlib.sha256(der).digest())
+    header, _, sig, si = pix.parse_jws(make_jws(pki, {}, alg="ES512", x5t=None, **{"x5t#S256": s256}))
+    pix.check_header(header)
+    jwk = make_jwk(pki)
+    del jwk["x5t"]; jwk["x5t#S256"] = s256
+    assert pix.select_jwk({"keys": [jwk]}, header, "ES512") is jwk
+    pix.check_thumbprint(pki.sign_cert, header)
+    pix.verify_signature("ES512", pix.jwk_public_key(jwk), si, sig)
+
+
+def test_thumbprint_checks_both_when_both_present():
+    pki = make_pki()
+    der = pki.sign_cert.public_bytes(serialization.Encoding.DER)
+    good1, good2 = _b64u(hashlib.sha1(der).digest()), _b64u(hashlib.sha256(der).digest())
+    pix.check_thumbprint(pki.sign_cert, {"x5t": good1, "x5t#S256": good2})
+    for h in ({"x5t": good1, "x5t#S256": good1}, {"x5t": good2, "x5t#S256": good2}, {}):
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.check_thumbprint(pki.sign_cert, h)
+        assert e.value.name == "x5c-thumbprint"
+
+
+@pytest.mark.parametrize("alg", ["none", "HS256", "RS1", None, "", "ps256", ["PS256"], 5])
+def test_check_alg_rejects(alg):
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.check_alg({} if alg is None else {"alg": alg})
+    assert e.value.name == "jws-alg"
+
+
+@pytest.mark.parametrize("data", [b"a.b", b"!!.e30.sig", b"W10.e30.c2ln", b"e30.e30.", b"e30.e30.c2ln.x",
+                                  b"e30=.e30.c2ln", b"e30.e30.c2+n", b" e30.e30.c2ln", b"e30.e30.c2ln\n",
+                                  b"\xff.e30.c2ln", b"e.e30.c2ln"])
+def test_parse_jws_rejects(data):
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.parse_jws(data)
+    assert e.value.name == "jws-format"
+
+
+@pytest.mark.parametrize("bad", ["e30=", "a+b", "a/b", "ab cd", "ab\n", "é", "a", "a b="])
+def test_b64url_decode_rejects(bad):
+    with pytest.raises(ValueError):
+        pix.b64url_decode(bad)
+
+
+def test_b64url_decode_accepts_unpadded():
+    assert pix.b64url_decode("e30") == b"{}"
+    assert pix.b64url_decode("_-8") == b"\xff\xef"
+    assert pix.b64url_decode("") == b""
+
+
+def test_tampered_payload_fails_signature():
+    pki = make_pki()
+    h, p, s, si = pix.parse_jws(make_jws(pki, {"v": "1.00"}))
+    forged = si.split(b".")[0] + b"." + base64.urlsafe_b64encode(b'{"v":"9.00"}').rstrip(b"=")
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.verify_signature("PS256", pix.jwk_public_key(make_jwk(pki)), forged, s)
+    assert e.value.name == "signature"
+
+
+def test_signature_wrong_length_and_key_type_mismatch():
+    es, rs = make_pki("ES256"), make_pki("RS256")
+    _, _, sig, si = pix.parse_jws(make_jws(es, {}, alg="ES256"))
+    key = pix.jwk_public_key(make_jwk(es))
+    pix.verify_signature("ES256", key, si, sig)
+    for bad in (sig[:-1], sig + b"\0", b"", sig[:32], sig + sig):
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.verify_signature("ES256", key, si, bad)
+        assert e.value.name == "signature"
+    padded = sig[:32] + b"\0" + sig[32:]  # same r, s numerically: only the length check rejects it
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.verify_signature("ES256", key, si, padded)
+    assert e.value.name == "signature"
+    flipped = bytes([sig[0] ^ 1]) + sig[1:]
+    with pytest.raises(pix.CheckFailed):
+        pix.verify_signature("ES256", key, si, flipped)
+    # alg family vs key type
+    _, _, rsig, rsi = pix.parse_jws(make_jws(rs, {}, alg="RS256"))
+    rkey = pix.jwk_public_key(make_jwk(rs))
+    pix.verify_signature("RS256", rkey, rsi, rsig)
+    for alg, k, s_, i in [("ES256", rkey, rsig, rsi), ("RS256", key, sig, si), ("PS256", key, sig, si)]:
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.verify_signature(alg, k, i, s_)
+        assert e.value.name == "signature"
+    # RS signature must not verify as PS and vice versa
+    with pytest.raises(pix.CheckFailed):
+        pix.verify_signature("PS256", rkey, rsi, rsig)
+    # ES384 signature from a P-256 key does not verify under ES384 (curve/alg mismatch)
+    with pytest.raises(pix.CheckFailed):
+        pix.verify_signature("ES384", key, si, sig + sig[:16])
+
+
+def test_ps256_requires_digest_size_salt():
+    pki = make_pki("PS256")
+    si = b"e30.e30"
+    h = hashes.SHA256()
+    key = pix.jwk_public_key(make_jwk(pki))
+    pix.verify_signature("PS256", key, si, pki.sign_key.sign(si, padding.PSS(padding.MGF1(h), 32), h))
+    for salt in (0, 20, 64):
+        sig = pki.sign_key.sign(si, padding.PSS(padding.MGF1(h), salt), h)
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.verify_signature("PS256", key, si, sig)
+        assert e.value.name == "signature"
+
+
+def test_select_jwk_failures():
+    pki = make_pki(); jwk = make_jwk(pki); h = {"kid": "k1", "x5t": jwk["x5t"]}
+    no_x5c = {k: v for k, v in jwk.items() if k != "x5c"}
+    for jwks, header in [({"keys": [jwk]}, {**h, "kid": "other"}),
+                         ({"keys": [{**jwk, "x5t": "AAAA"}]}, h),
+                         ({"keys": [{**jwk, "key_ops": ["sign"]}]}, h),
+                         ({"keys": [{k: v for k, v in jwk.items() if k != "key_ops"}]}, h),
+                         ({"keys": [jwk, dict(jwk)]}, h),                       # duplicate kid
+                         ({"keys": [no_x5c]}, h), ({"keys": [{**jwk, "x5c": []}]}, h),
+                         ({"keys": [{**jwk, "kty": "EC"}]}, h),                 # kty vs alg
+                         ({"keys": [{**jwk, "n": "!!"}]}, h),
+                         ({"keys": "x"}, h), ({"keys": [1]}, h), ([], h),
+                         ({"nokeys": []}, h)]:
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.select_jwk(jwks, header, "PS256")
+        assert e.value.name == "jwk-select"
+    # x5t in header missing from jwk, and header with neither
+    for header in ({"kid": "k1", "x5t#S256": "AAAA"}, {"kid": "k1"}):
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.select_jwk({"keys": [jwk]}, header, "PS256")
+        assert e.value.name == "jwk-select"
+
+
+def test_select_jwk_ec_curve_must_match_alg():
+    pki = make_pki("ES256"); jwk = make_jwk(pki); h = {"kid": "k1", "x5t": jwk["x5t"]}
+    assert pix.select_jwk({"keys": [jwk]}, h, "ES256") is jwk
+    for alg in ("ES384", "ES512", "PS256"):
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.select_jwk({"keys": [jwk]}, h, alg)
+        assert e.value.name == "jwk-select"
+    with pytest.raises(pix.CheckFailed):
+        pix.select_jwk({"keys": [{**jwk, "x": _int_b64u(5, 32)}]}, h, "ES256")  # point not on curve
+
+
+def test_check_header():
+    ok = {"jku": "https://x/y", "kid": "k", "x5t": "a"}
+    pix.check_header(ok)
+    pix.check_header({**{k: v for k, v in ok.items() if k != "x5t"}, "x5t#S256": "a"})
+    for missing in ("jku", "kid", "x5t"):
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.check_header({k: v for k, v in ok.items() if k != missing})
+        assert e.value.name == "jws-header"
+
+
+def test_thumbprint_and_key_mismatch():
+    a, b = make_pki(), make_pki()
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.check_thumbprint(a.sign_cert, {"x5t": make_jwk(b)["x5t"]})
+    assert e.value.name == "x5c-thumbprint"
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.check_jwk_matches_cert(make_jwk(b), a.sign_cert)
+    assert e.value.name == "jwk-matches-cert"
+
+
+def test_verify_chain_untrusted_and_expired():
+    a, b = make_pki(), make_pki()
+    with pytest.raises(pix.CheckFailed):
+        pix.verify_chain(make_jwk(a)["x5c"], b.trust, NOW)              # broken chain
+    with pytest.raises(pix.CheckFailed):
+        pix.verify_chain(make_jwk(a)["x5c"], a.trust, datetime(2100, 1, 1, tzinfo=UTC))
+
+
+def test_verify_chain_error_mapping_and_ku():
+    pki = make_pki()
+    x5c = make_jwk(pki)["x5c"]
+    pix.verify_chain(x5c, pki.trust, NOW)
+    pix.verify_chain(x5c[:2], pki.trust, NOW)  # root not sent: still trusted via store
+    for bad in ([], ["!!!"], ["AAAA"], [x5c[0] + "x"], x5c[1:], [x5c[1]], [5]):
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.verify_chain(bad, pki.trust, NOW)
+        assert e.value.name == "x5c-chain"
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.verify_chain(x5c, [], NOW)
+    assert e.value.name == "x5c-chain"
+    # a leaf lacking digitalSignature is rejected (the site cert has no KeyUsage at all)
+    site = base64.b64encode(pki.site_cert.public_bytes(serialization.Encoding.DER)).decode()
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.verify_chain([site, *x5c[1:]], pki.trust, NOW)
+    assert e.value.name == "x5c-chain"
+
+
+def test_make_jws_alg_override_and_delete():
+    pki = make_pki()
+    h, *_ = pix.parse_jws(make_jws(pki, {}, alg="PS256", alg_override="none", kid=None))
+    assert h["alg"] == "none" and "kid" not in h
 
 
 if __name__ == "__main__":

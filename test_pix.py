@@ -9,6 +9,7 @@ import base64
 import contextlib
 import dataclasses
 import functools
+import gc
 import hashlib
 import http.client
 import http.server
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import warnings
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -1279,6 +1281,23 @@ def test_https_get_errors(route, match):
         with pytest.raises(pix.PixError, match=match) as e:
             pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), max_bytes=1024)
     assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+@pytest.mark.parametrize("route", [(302, {"Location": "/x"}, b""), (200, {}, b"x" * 2048),
+                                   (200, {"Content-Length": "2048"}, b"")])
+def test_https_get_error_paths_close_the_socket(route):
+    pki = make_pki(site_host="localhost")
+    with tls_server(pki, {"/p": route}) as port, warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        cycle = []
+        try:
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), max_bytes=1024)
+        except pix.PixError as e:
+            cycle += [e, cycle]  # free the traceback's frames via the cyclic GC, as pytest.raises does
+        assert cycle, "expected PixError"
+        del cycle
+        gc.collect()
+    assert [str(w.message) for w in caught if issubclass(w.category, ResourceWarning)] == []
 
 
 def test_https_get_untrusted_cert():

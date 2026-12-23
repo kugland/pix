@@ -394,7 +394,7 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
     if ctx.minimum_version < ssl.TLSVersion.TLSv1_2:
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
-    conn = None
+    conn = resp = None
     try:
         conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
         conn.request("GET", path, headers={"Accept": accept, "User-Agent": "pix.py"})
@@ -424,7 +424,9 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
         return Response(b"".join(chunks), resp.getheader("Content-Type") or "", chain, tls_version)
     except (OSError, ssl.SSLError, TimeoutError, http.client.HTTPException, UnicodeError) as e:
         raise PixError(f"cannot fetch from {host}: {e}", EXIT_NETWORK) from e
-    finally:
+    finally:  # the response holds its own reference to the socket: close both
+        if resp is not None:
+            resp.close()
         if conn is not None:
             conn.close()
 

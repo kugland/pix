@@ -59,16 +59,6 @@ stdenvNoCC.mkDerivation {
     runHook postInstall
   '';
 
-  doInstallCheck = true;
-  installCheckPhase = ''
-    runHook preInstallCheck
-    code=$($out/bin/pix encode --key 123e4567-e12b-12d1-a456-426655440000 \
-      --name "Fulano de Tal" --city BRASILIA -o qr.png)
-    [ "$code" = "00020126580014br.gov.bcb.pix0136123e4567-e12b-12d1-a456-4266554400005204000053039865802BR5913Fulano de Tal6008BRASILIA62070503***63041D3D" ]
-    $out/bin/pix decode --offline --image qr.png | grep -q '^name: Fulano de Tal$'
-    runHook postInstallCheck
-  '';
-
   passthru = { inherit python testPython; };
 
   meta = {

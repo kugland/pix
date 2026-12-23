@@ -862,6 +862,78 @@ def test_verify_untrusted_chain_and_wrong_key_not_trusted():
     assert status(r)["jwk-matches-cert"] == "FAIL" and not r.trusted
 
 
+def _dup_extension_leaf(pki) -> bytes:
+    pols = pki.site_cert.extensions.get_extension_for_class(x509.CertificatePolicies).value
+    fake = x509.ObjectIdentifier("2.5.29.33")  # same encoded length as certificatePolicies (2.5.29.32)
+    b = (x509.CertificateBuilder().subject_name(pki.site_cert.subject).issuer_name(pki.inter.subject)
+         .public_key(pki.site_key.public_key()).serial_number(1)
+         .not_valid_before(datetime(2020, 1, 1)).not_valid_after(datetime(2099, 1, 1))
+         .add_extension(pols, False)
+         .add_extension(x509.UnrecognizedExtension(fake, pols.public_bytes()), False))
+    der = b.sign(pki.site_key, hashes.SHA256()).public_bytes(DER)
+    assert der.count(b"\x55\x1d\x21") == 1
+    return der.replace(b"\x55\x1d\x21", b"\x55\x1d\x20")
+
+
+def test_verify_duplicate_extension_site_cert_does_not_crash():
+    pki = make_pki()
+    leaf = _dup_extension_leaf(pki)
+    with pytest.raises(x509.DuplicateExtension):
+        x509.load_der_x509_certificate(leaf).extensions
+    r = run_verify(pki=pki, resp_kw={"peer_chain": [leaf]})
+    s = status(r)
+    assert s["site-cert-ev"] == s["site-cert-no-wildcard"] == "FAIL" and s["signature"] == "PASS" and r.trusted
+
+
+def test_verify_rec_payload_parsed_but_content_checks_skipped():
+    r = run_verify(location="pix.example.com/rec/x", payload={"idRec": "R1"})
+    s = status(r)
+    assert r.trusted and r.payload == {"idRec": "R1"}
+    assert s["payload-status"] == s["payload-expiry"] == s["payload-key"] == s["payload-txid"] == "SKIPPED"
+    assert [c for c in r.checks if c.name == "payload-key"][0].detail == "not applicable to recurrence payloads"
+
+
+def test_verify_rec_non_object_payload():
+    pki = make_pki()
+    h = {"alg": "PS256", "jku": "https://pix.example.com/jwks", "kid": "k1", "x5t": make_jwk(pki)["x5t"]}
+    si = (_b64u(json.dumps(h).encode()) + "." + _b64u(b"[]")).encode()
+    hh = hashes.SHA256()
+    sig = pki.sign_key.sign(si, padding.PSS(padding.MGF1(hh), 32), hh)
+    r = run_verify(pki=pki, location="pix.example.com/rec/x", body=si + b"." + _b64u(sig).encode())
+    assert r.trusted and r.payload is None and status(r)["payload-txid"] == "FAIL"
+
+
+def _assert_untrusted_signature(r):
+    s = status(r)
+    assert s["signature"] == "FAIL" and not r.trusted and r.payload is None
+    assert s["x5c-chain"] == "PASS"
+    for n in ("payload-txid", "payload-status", "payload-expiry", "payload-key"):
+        c = [c for c in r.checks if c.name == n][0]
+        assert (c.status, c.detail) == ("SKIPPED", "skipped: signature failed")
+
+
+def test_verify_tampered_payload_is_untrusted():
+    pki = make_pki()
+    h, p, sig, si = pix.parse_jws(make_jws(pki, {"txid": "t1", "chave": "k"}))
+    forged = si.split(b".")[0] + b"." + _b64u(b'{"txid":"t1","chave":"evil"}').encode()
+    _assert_untrusted_signature(run_verify(pki=pki, body=forged + b"." + _b64u(sig).encode()))
+
+
+def test_verify_wrong_signer_same_key_type_is_untrusted():
+    pki, other = make_pki(), make_pki()
+    assert type(pki.sign_key) is type(other.sign_key)
+    jws = make_jws(pki, {"txid": "t1"})
+    si, _, _ = jws.rpartition(b".")
+    hh = hashes.SHA256()
+    sig = other.sign_key.sign(si, padding.PSS(padding.MGF1(hh), 32), hh)
+    _assert_untrusted_signature(run_verify(pki=pki, body=si + b"." + _b64u(sig).encode()))
+
+
+def test_verify_step_name_mismatch_is_a_programming_error():
+    with pytest.raises(AssertionError):
+        pix._run_step("jws-alg", lambda: (_ for _ in ()).throw(pix.CheckFailed("signature", "x")))
+
+
 def test_check_host_homolog():
     assert pix.check_host("qrcode-h.banco.com.br/x", False).status == "FAIL"
     assert pix.check_host("qrcode-h.banco.com.br/x", True).status == "WARN"

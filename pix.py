@@ -596,7 +596,7 @@ def _site_checks(resp: Response) -> list[Check]:
         if not resp.peer_chain:
             raise ValueError("no peer certificate")
         leaf = x509.load_der_x509_certificate(resp.peer_chain[0])
-    except (ValueError, TypeError) as e:
+    except Exception as e:
         detail = f"cannot read site certificate: {e}"
         return [Check(ev_name, "FAIL", detail), Check(wc_name, "FAIL", detail)]
     try:
@@ -606,7 +606,7 @@ def _site_checks(resp: Response) -> list[Check]:
                     Check(ev_name, "FAIL", "certificate policies lack the EV OID 2.23.140.1.1"))
     except x509.ExtensionNotFound:
         ev_check = Check(ev_name, "FAIL", "certificate has no CertificatePolicies extension")
-    except ValueError as e:
+    except Exception as e:  # e.g. x509.DuplicateExtension from a hostile certificate
         ev_check = Check(ev_name, "FAIL", f"cannot read certificate policies: {e}")
     try:
         names = []
@@ -618,7 +618,7 @@ def _site_checks(resp: Response) -> list[Check]:
         names += [a.value for a in leaf.subject.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)]
         wild = [n for n in names if isinstance(n, str) and n.startswith("*.")]
         wc_check = (Check(wc_name, "FAIL", f"wildcard name: {wild[0]}") if wild else Check(wc_name, "PASS"))
-    except ValueError as e:
+    except Exception as e:
         wc_check = Check(wc_name, "FAIL", f"cannot read certificate names: {e}")
     return [ev_check, wc_check]
 
@@ -693,8 +693,15 @@ def _payload_checks(payload: dict, kind: str, qr_txid: str, now: datetime) -> li
     return [txid_check, status_check, _expiry_check(payload, kind, now), key_check]
 
 
-_CHAIN_STEPS = ("jws-format", "jws-alg", "jws-header", "jku-host", "jwk-select",
-                "x5c-thumbprint", "jwk-matches-cert", "x5c-chain", "signature")
+def _run_step(name: str, fn) -> Check:
+    try:
+        fn()
+    except CheckFailed as e:
+        assert e.name == name, f"step {name!r} raised CheckFailed for {e.name!r}"
+        return Check(name, "FAIL", e.detail)
+    return Check(name, "PASS")
+
+
 _PAYLOAD_STEPS = ("payload-txid", "payload-status", "payload-expiry", "payload-key")
 
 
@@ -710,20 +717,6 @@ def verify_dynamic(location: str, resp: Response, fetch_jwks: Callable[[str], by
     mime = (resp.content_type or "").split(";", 1)[0].strip().lower()
     checks.append(Check("content-type", "PASS") if mime == "application/jose"
                   else Check("content-type", "WARN", f"expected application/jose, got {resp.content_type!r}"))
-
-    done: dict[str, Check] = {}
-    failed_name: str | None = None
-
-    def run(name: str, fn):
-        nonlocal failed_name
-        try:
-            result = fn()
-        except CheckFailed as e:
-            done[name] = Check(name, "FAIL", e.detail)
-            failed_name = name
-            return None
-        done[name] = Check(name, "PASS")
-        return result
 
     state: dict = {}
 
@@ -768,29 +761,34 @@ def verify_dynamic(location: str, resp: Response, fetch_jwks: Callable[[str], by
         ("x5c-chain", lambda: verify_chain(state["jwk"]["x5c"], trust, now)),
         ("signature", step_signature),
     ]
+    failed_name: str | None = None
     for name, fn in steps:
         if failed_name is not None:
-            done[name] = Check(name, "SKIPPED", f"skipped: {failed_name} failed")
+            checks.append(Check(name, "SKIPPED", f"skipped: {failed_name} failed"))
             continue
-        run(name, fn)
-    checks += [done[n] for n in _CHAIN_STEPS]
+        c = _run_step(name, fn)
+        checks.append(c)
+        if c.status != "PASS":
+            failed_name = name
+    sig_ok = failed_name is None
 
     report = Report(checks)
+    if not sig_ok:
+        checks += [Check(n, "SKIPPED", f"skipped: {failed_name} failed") for n in _PAYLOAD_STEPS]
+        return report
+    try:
+        payload = json.loads(state["payload"])
+    except (ValueError, RecursionError):
+        payload = None
+    if not isinstance(payload, dict):
+        checks.append(Check("payload-txid", "FAIL", "payload is not a JSON object"))
+        checks += [Check(n, "SKIPPED", "skipped: payload-txid failed") for n in _PAYLOAD_STEPS[1:]]
+        return report
+    report.payload = payload
     if kind == "rec":
         checks += [Check(n, "SKIPPED", "not applicable to recurrence payloads") for n in _PAYLOAD_STEPS]
-    elif done["signature"].status != "PASS":
-        checks += [Check(n, "SKIPPED", f"skipped: {failed_name} failed") for n in _PAYLOAD_STEPS]
     else:
-        try:
-            payload = json.loads(state["payload"])
-        except (ValueError, RecursionError):
-            payload = None
-        if not isinstance(payload, dict):
-            checks.append(Check("payload-txid", "FAIL", "payload is not a JSON object"))
-            checks += [Check(n, "SKIPPED", "skipped: payload-txid failed") for n in _PAYLOAD_STEPS[1:]]
-        else:
-            report.payload = payload
-            checks += _payload_checks(payload, kind, qr_txid, now)
+        checks += _payload_checks(payload, kind, qr_txid, now)
     return report
 
 

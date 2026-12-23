@@ -111,6 +111,65 @@ def test_decode_missing_gui():
         pix.PixCode.from_string(body + pix.crc16(body))
 
 
+def _pix_account(key: str) -> str:
+    return pix.tlv("26", pix.tlv("00", "br.gov.bcb.pix") + pix.tlv("01", key))
+
+
+_REST = "".join(pix.tlv(i, v) for i, v in (("52", "0000"), ("53", "986"), ("58", "BR"), ("59", "N"),
+                                            ("60", "C"))) + pix.tlv("62", pix.tlv("05", "***"))
+
+
+def _with_crc(body: str) -> str:
+    return body + "6304" + pix.crc16(body + "6304")
+
+
+def test_decode_rejects_code_read_differently_by_byte_length_decoders():
+    # Field 02 holds k 'é' (2 bytes each) followed by a Pix template with key EVIL. Counting
+    # characters, 02 swallows that template; counting bytes, 02 ends after the 'é's and EVIL
+    # becomes the first Pix template. Both readings are valid TLV, so the code is ambiguous.
+    hidden = _pix_account("EVIL")
+    k = len(hidden)
+    code = _with_crc(pix.tlv("00", "01") + f"02{2 * k:02d}" + "é" * k + hidden + _pix_account("REAL") + _REST)
+    with pytest.raises(pix.PixError, match="ambiguous"):
+        pix.PixCode.from_string(code)
+
+
+def test_decode_accepts_non_ascii_whichever_way_lengths_are_counted():
+    for length in (9, 10):  # "São Paulo": 9 characters, 10 UTF-8 bytes
+        code = _with_crc(pix.tlv("00", "01") + _pix_account("k") + _REST.replace("5901N", f"59{length:02d}São Paulo"))
+        assert pix.PixCode.from_string(code).name == "São Paulo"
+
+
+@pytest.mark.parametrize("body, msg", [
+    (pix.tlv("00", "01") + _pix_account("k") + pix.tlv("54", "1.00") + pix.tlv("54", "9999.00") + _REST,
+     "duplicate field 54"),
+    (pix.tlv("00", "01") + pix.tlv("26", pix.tlv("00", "br.gov.bcb.pix") + pix.tlv("01", "a") + pix.tlv("01", "b"))
+     + _REST, "duplicate field 26.01"),
+    (pix.tlv("00", "01") + _pix_account("a") + _pix_account("b").replace("26", "27", 1) + _REST,
+     "more than one"),
+])
+def test_decode_rejects_fields_other_decoders_may_read_differently(body, msg):
+    with pytest.raises(pix.PixError, match=msg):
+        pix.PixCode.from_string(_with_crc(body))
+
+
+def test_decode_requires_a_real_crc_field():
+    # The trailing "6304" + CRC sit inside field 99's value: no field 63 exists.
+    prefix = pix.tlv("00", "01") + _pix_account("k") + _REST + "9912abcd6304"
+    with pytest.raises(pix.PixError, match="CRC field"):
+        pix.PixCode.from_string(prefix + pix.crc16(prefix))
+
+
+def test_only_the_exact_pix_gui_is_labelled_pix():
+    # from_string ignores a template whose GUI differs in case; the TLV tree must not call it Pix.
+    other = pix.tlv("27", pix.tlv("00", "BR.GOV.BCB.PIX") + pix.tlv("01", "b"))
+    code = _with_crc(pix.tlv("00", "01") + _pix_account("a") + other + _REST)
+    p = pix.PixCode.from_string(code)
+    t27 = next(n for n in pix.decode_result(code, p, [])["tlv"] if n["id"] == "27")
+    assert p.key == "a"
+    assert (t27["name"], t27["children"][1]["name"]) == ("Merchant Account Information", "Payment network specific")
+
+
 def test_encode_static_full():
     p = pix.PixCode(name="José Açaí", city="São Paulo", key="a@b.co",
                     amount=Decimal("10"), txid="Pedido42", info="obrigado", cep="01310100")

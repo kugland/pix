@@ -111,14 +111,24 @@ def _parse(s: str, top: bool, by_bytes: bool) -> list[Field]:
 
 
 def parse_tlv(s: str) -> list[Field]:
-    """Parse TLV text, counting characters; fall back to UTF-8 byte counting."""
+    """Parse TLV text, counting characters; fall back to UTF-8 byte counting.
+
+    A code that is valid both ways but reads differently is rejected: decoders that count
+    bytes would show its user other fields (e.g. another Pix key) than the ones we show."""
     try:
-        return _parse(s, True, False)
+        by_chars = _parse(s, True, False)
     except PixError as char_err:
         try:
             return _parse(s, True, True)
         except PixError:
             raise char_err from None
+    try:
+        by_bytes = _parse(s, True, True)
+    except PixError:
+        return by_chars
+    if by_bytes != by_chars:
+        raise PixError("ambiguous TLV: lengths counted as characters and as UTF-8 bytes give different fields")
+    return by_chars
 
 
 LOCATION_RE = re.compile(r"^(?P<host>(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63})(?P<path>/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)$")
@@ -178,6 +188,21 @@ def _require_ascii(name: str, value: str | None) -> None:
         raise PixError(f"{name} must be ASCII")
 
 
+def is_pix_template(f: Field) -> bool:
+    """Whether template `f` carries the Pix GUI (exact match, as Pix codes are generated)."""
+    return any(c.id == "00" and c.value == PIX_GUI for c in f.children)
+
+
+def _reject_duplicates(fields: list[Field], prefix: str = "") -> None:
+    """Repeated IDs read differently across decoders (first vs last wins), so refuse them."""
+    seen: set[str] = set()
+    for f in fields:
+        if f.id in seen:
+            raise PixError(f"duplicate field {prefix}{f.id}")
+        seen.add(f.id)
+        _reject_duplicates(list(f.children), f"{prefix}{f.id}.")
+
+
 @dataclass
 class PixCode:
     name: str
@@ -207,6 +232,9 @@ class PixCode:
         if expected != got.upper():
             raise PixError(f"CRC mismatch: expected {expected}, got {got}")
         fields = parse_tlv(s)
+        if fields[-1].id != "63" or len(fields[-1].value) != 4:
+            raise PixError("CRC field (63) must be the last field")
+        _reject_duplicates(fields)
         top = {f.id: f for f in fields}
 
         def req(fid: str, what: str) -> Field:
@@ -218,10 +246,12 @@ class PixCode:
             raise PixError("payload format indicator (00) must be 01")
         if "01" in top and top["01"].value not in ("11", "12"):
             raise PixError(f"point of initiation method (01) must be 11 or 12, got {top['01'].value!r}")
-        tmpl = next((f for f in fields if f.id in MERCHANT_ACCOUNT_IDS
-                     and any(c.id == "00" and c.value == PIX_GUI for c in f.children)), None)
-        if tmpl is None:
+        pix_tmpls = [f for f in fields if f.id in MERCHANT_ACCOUNT_IDS and is_pix_template(f)]
+        if not pix_tmpls:
             raise PixError(f"no merchant account template (26-51) with GUI {PIX_GUI}")
+        if len(pix_tmpls) > 1:
+            raise PixError(f"more than one merchant account template with GUI {PIX_GUI}")
+        tmpl = pix_tmpls[0]
         if req("53", "currency").value != "986":
             raise PixError("currency (53) must be 986")
         if req("58", "country").value != "BR":
@@ -229,10 +259,8 @@ class PixCode:
         name, city = req("59", "name").value, req("60", "city").value
         child = {c.id: c.value for c in tmpl.children}
         rec_url = None
-        if "80" in top:
-            rec = {c.id: c.value for c in top["80"].children}
-            if rec.get("00") == PIX_GUI:
-                rec_url = rec.get("25")
+        if "80" in top and is_pix_template(top["80"]):
+            rec_url = next((c.value for c in top["80"].children if c.id == "25"), None)
         amount = None
         if "54" in top:
             raw = top["54"].value
@@ -1001,17 +1029,13 @@ _ADDITIONAL_DATA_NAMES = {
 }
 
 
-def _is_pix_template(f: Field) -> bool:
-    return bool(f.children) and f.children[0].id == "00" and f.children[0].value.lower() == PIX_GUI
-
-
 def tag_name(f: Field, parent: Field | None = None) -> str:
     """Human-readable EMV MPM / BR Code name of field `f` (inside `parent`, if nested)."""
     n = int(f.id)
     if parent is None:
         if f.id in _TAG_NAMES:
             return _TAG_NAMES[f.id]
-        pix = " - Pix" if _is_pix_template(f) else ""
+        pix = " - Pix" if is_pix_template(f) else ""
         if 2 <= n <= 51:
             return "Merchant Account Information" + pix
         if 80 <= n <= 99:
@@ -1025,7 +1049,7 @@ def tag_name(f: Field, parent: Field | None = None) -> str:
     if f.id == "00":
         return "Globally Unique Identifier (GUI)"
     account = int(parent.id) <= 51
-    if _is_pix_template(parent):
+    if is_pix_template(parent):
         name = (_PIX_ACCOUNT_NAMES if account else _PIX_REC_NAMES).get(f.id)
         if name:
             return name

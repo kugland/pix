@@ -5,6 +5,7 @@
 # python-preference = "only-managed"
 # ///
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,94 @@ def test_parse_tlv_utf8_byte_lengths():
 def test_tlv_too_long():
     with pytest.raises(pix.PixError):
         pix.tlv("26", "x" * 100)
+
+
+def test_decode_static():
+    p = pix.PixCode.from_string(STATIC)
+    assert (p.kind, p.key, p.name, p.city, p.txid, p.amount) == (
+        "static", "123e4567-e12b-12d1-a456-426655440000", "Fulano de Tal", "BRASILIA", "***", None)
+
+
+def test_decode_dynamic_and_composite():
+    assert pix.PixCode.from_string(DYNAMIC).url == "pix.example.com/8b3da2f39a4140d1a91abd93113bd441"
+    c = pix.PixCode.from_string(COMPOSITE)
+    assert (c.kind, c.rec_url, c.key, c.url) == (
+        "composite", "pix.example.com/rec/2353c790eefb11eaadc10242ac120002", None, None)
+
+
+@pytest.mark.parametrize("code", ["STATIC", "DYNAMIC"])
+def test_roundtrip_golden(code):
+    s = globals()[code]
+    assert pix.PixCode.from_string(s).encode() == s
+
+
+def test_decode_whitespace_and_lowercase_crc():
+    assert pix.PixCode.from_string(f"  {STATIC[:-4]}{STATIC[-4:].lower()}\n").key
+
+
+def test_decode_crc_mismatch():
+    with pytest.raises(pix.PixError, match="CRC mismatch"):
+        pix.PixCode.from_string(STATIC[:-4] + "0000")
+
+
+def test_decode_missing_gui():
+    body = STATIC.replace("br.gov.bcb.pix", "br.gov.bcb.xyz")[:-4]
+    with pytest.raises(pix.PixError, match="br.gov.bcb.pix"):
+        pix.PixCode.from_string(body + pix.crc16(body))
+
+
+def test_encode_static_full():
+    p = pix.PixCode(name="José Açaí", city="São Paulo", key="a@b.co",
+                    amount=Decimal("10"), txid="Pedido42", info="obrigado", cep="01310100")
+    s = p.encode()
+    q = pix.PixCode.from_string(s)
+    assert (q.name, q.city, q.amount, q.txid, q.info, q.cep) == (
+        "Jose Acai", "Sao Paulo", Decimal("10.00"), "Pedido42", "obrigado", "01310100")
+    assert "540510.00" in s and not s.startswith("000201010212")
+
+
+@pytest.mark.parametrize("kwargs, msg", [
+    (dict(name="x" * 26), "name"), (dict(city="x" * 16), "city"),
+    (dict(txid="has space"), "txid"), (dict(txid="x" * 26), "txid"),
+    (dict(key="k" * 70, info="i" * 30), "99"), (dict(fss="123"), "fss"),
+    (dict(cep="0131-010"), "cep"), (dict(name="名前"), "ASCII"),
+    (dict(info="ação"), "ASCII"),
+])
+def test_encode_rejects(kwargs, msg):
+    base = dict(name="N", city="C", key="k")
+    with pytest.raises(pix.PixError, match=msg):
+        pix.PixCode(**{**base, **kwargs}).encode()
+
+
+def test_encode_dynamic():
+    s = pix.PixCode(name="N", city="C", url="pix.example.com/abc").encode()
+    assert s.startswith("000201010212") and "62070503***" in s
+    with pytest.raises(pix.PixError, match="77"):
+        pix.PixCode(name="N", city="C", url="h.example.com/" + "a" * 70).encode()
+    with pytest.raises(pix.PixError, match="txid"):
+        pix.PixCode(name="N", city="C", url="pix.example.com/abc", txid="T1").encode()
+
+
+@pytest.mark.parametrize("text, expected", [("10", "10.00"), ("12,5", "12.50"), ("0.01", "0.01")])
+def test_parse_amount_ok(text, expected):
+    assert f"{pix.parse_amount(text):.2f}" == expected
+
+
+@pytest.mark.parametrize("text", ["0", "-1", "1.234,56", "1.005", "abc", "99999999999.00"])
+def test_parse_amount_bad(text):
+    with pytest.raises(pix.PixError):
+        pix.parse_amount(text)
+
+
+@pytest.mark.parametrize("loc", ["https://pix.example.com/x", "localhost/x", "pix.example.com",
+                                 "pix.example.com/" + "a" * 70, "pix.exa mple.com/x"])
+def test_validate_location_rejects(loc):
+    with pytest.raises(pix.PixError):
+        pix.validate_location(loc)
+
+
+def test_validate_location_ok():
+    assert pix.validate_location("pix.example.com/cobv/8b3da2f3") == "pix.example.com"
 
 
 if __name__ == "__main__":

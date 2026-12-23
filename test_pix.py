@@ -765,8 +765,10 @@ def test_verify_header_failures(kw, check):
 
 
 def test_verify_site_cert_failures_do_not_block_signature():
-    s = status(run_verify(pki=make_pki(ev=False, wildcard=True)))
+    r = run_verify(pki=make_pki(ev=False, wildcard=True))
+    s = status(r)
     assert s["site-cert-ev"] == s["site-cert-no-wildcard"] == "FAIL" and s["signature"] == "PASS"
+    assert r.failed and not r.trusted  # trusted means signature PASS and no FAIL anywhere
 
 
 def test_verify_empty_peer_chain_and_garbage_leaf():
@@ -803,7 +805,7 @@ def test_verify_non_object_payload_is_untrusted_content_but_signed():
         sig = pki.sign_key.sign(si, padding.PSS(padding.MGF1(hh), 32), hh)
         r = run_verify(pki=pki, body=si + b"." + _b64u(sig).encode())
         s = status(r)
-        assert s["signature"] == "PASS" and r.trusted and r.payload is None
+        assert s["signature"] == "PASS" and not r.trusted and r.payload is None
         assert s["payload-txid"] == "FAIL" and s["payload-status"] == s["payload-key"] == "SKIPPED"
 
 
@@ -889,7 +891,8 @@ def test_verify_duplicate_extension_site_cert_does_not_crash():
         x509.load_der_x509_certificate(leaf).extensions
     r = run_verify(pki=pki, resp_kw={"peer_chain": [leaf]})
     s = status(r)
-    assert s["site-cert-ev"] == s["site-cert-no-wildcard"] == "FAIL" and s["signature"] == "PASS" and r.trusted
+    assert s["site-cert-ev"] == s["site-cert-no-wildcard"] == "FAIL" and s["signature"] == "PASS"
+    assert not r.trusted
 
 
 def test_verify_rec_payload_parsed_but_content_checks_skipped():
@@ -907,7 +910,7 @@ def test_verify_rec_non_object_payload():
     hh = hashes.SHA256()
     sig = pki.sign_key.sign(si, padding.PSS(padding.MGF1(hh), 32), hh)
     r = run_verify(pki=pki, location="pix.example.com/rec/x", body=si + b"." + _b64u(sig).encode())
-    assert r.trusted and r.payload is None and status(r)["payload-txid"] == "FAIL"
+    assert not r.trusted and r.payload is None and status(r)["payload-txid"] == "FAIL"
 
 
 def _assert_untrusted_signature(r):
@@ -939,6 +942,67 @@ def test_verify_wrong_signer_same_key_type_is_untrusted():
 def test_verify_step_name_mismatch_is_a_programming_error():
     with pytest.raises(AssertionError):
         pix._run_step("jws-alg", lambda: (_ for _ in ()).throw(pix.CheckFailed("signature", "x")))
+
+
+def _unknown_spki_jwk(pki) -> dict:
+    """JWK whose x5c[0] has an unknown SPKI algorithm OID (x5t updated, JWK key unchanged)."""
+    der = pki.sign_cert.public_bytes(DER)
+    rsa_oid = bytes.fromhex("06092A864886F70D010101")  # rsaEncryption
+    assert der.count(rsa_oid) == 1
+    bad = der.replace(rsa_oid, bytes.fromhex("06092A864886F70D01017F"))
+    jwk = make_jwk(pki)
+    jwk["x5c"] = [base64.b64encode(bad).decode()] + jwk["x5c"][1:]
+    jwk["x5t"] = _b64u(hashlib.sha1(bad).digest())
+    return jwk
+
+
+def test_verify_unknown_spki_algorithm_is_a_failed_check():
+    pki = make_pki("PS256")
+    jwk = _unknown_spki_jwk(pki)
+    resp = pix.Response(make_jws(pki, {"txid": "t"}, x5t=jwk["x5t"]), "application/jose",
+                        [pki.site_cert.public_bytes(DER)], "TLSv1.3")
+    r = pix.verify_dynamic("pix.example.com/cob/a", resp, lambda u: json.dumps({"keys": [jwk]}).encode(),
+                           pki.trust, NOW)
+    s = status(r)
+    assert s["x5c-thumbprint"] == "PASS" and s["jwk-matches-cert"] == "FAIL"
+    assert s["x5c-chain"] == s["signature"] == "SKIPPED" and not r.trusted
+
+
+def test_primitives_map_unknown_spki_algorithm():
+    pki = make_pki("PS256")
+    jwk = _unknown_spki_jwk(pki)
+    cert = x509.load_der_x509_certificate(base64.b64decode(jwk["x5c"][0]))
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.check_jwk_matches_cert(jwk, cert)
+    assert e.value.name == "jwk-matches-cert"
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.verify_chain(jwk["x5c"], pki.trust, NOW)
+    assert e.value.name == "x5c-chain"
+
+
+def test_cli_unknown_spki_algorithm_reports_and_exits_2(monkeypatch, capsys):
+    pki = make_pki("PS256")
+    jwk = _unknown_spki_jwk(pki)
+    resp = pix.Response(make_jws(pki, {"txid": "t"}, x5t=jwk["x5t"]), "application/jose",
+                        [pki.site_cert.public_bytes(DER)], "TLSv1.3")
+    monkeypatch.setattr(pix, "fetch_jws", lambda loc, params=None, **kw: resp)
+    monkeypatch.setattr(pix, "fetch_jwks", lambda jku, **kw: json.dumps({"keys": [jwk]}).encode())
+    monkeypatch.setattr(pix, "load_trust_store", lambda: pki.trust)
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
+    assert pix.main(["decode", code]) == 2
+    out = capsys.readouterr().out
+    assert "[FAIL] jwk-matches-cert" in out and "UNTRUSTED: signature not verified" in out
+
+
+def test_run_step_maps_unexpected_exceptions_to_fail():
+    c = pix._run_step("signature", lambda: 1 / 0)
+    assert (c.name, c.status, c.detail) == ("signature", "FAIL", "ZeroDivisionError: division by zero")
+    def network(): raise pix.PixError("down", pix.EXIT_NETWORK)
+    with pytest.raises(pix.PixError):  # network errors still abort with exit 3
+        pix._run_step("jwk-select", network)
+    def assertion(): raise AssertionError("bug")
+    with pytest.raises(AssertionError):
+        pix._run_step("jwk-select", assertion)
 
 
 def test_check_host_homolog():

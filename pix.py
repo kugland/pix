@@ -32,7 +32,7 @@ from typing import Callable, Literal
 
 import zxingcpp
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.utils import CryptographyDeprecationWarning
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
@@ -499,7 +499,7 @@ def select_jwk(jwks: dict, header: dict, alg: str) -> dict:
         fail(f"crv {jwk.get('crv')!r} does not fit alg {alg}")
     try:
         key = jwk_public_key(jwk)
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError, UnsupportedAlgorithm):
         fail("malformed key parameters")
     if isinstance(key, rsa.RSAPublicKey) and key.key_size < 2048:
         fail(f"RSA modulus is {key.key_size} bits, need at least 2048")
@@ -541,13 +541,15 @@ def jwk_public_key(jwk: dict):
 
 
 def check_jwk_matches_cert(jwk: dict, cert: x509.Certificate) -> None:
+    spki = serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
     try:
-        jwk_spki = jwk_public_key(jwk).public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    except (ValueError, TypeError, KeyError):
+        jwk_spki = jwk_public_key(jwk).public_bytes(*spki)
+    except (ValueError, TypeError, KeyError, UnsupportedAlgorithm):
         raise CheckFailed("jwk-matches-cert", "malformed JWK key") from None
-    cert_spki = cert.public_key().public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    try:
+        cert_spki = cert.public_key().public_bytes(*spki)
+    except (ValueError, UnsupportedAlgorithm) as e:
+        raise CheckFailed("jwk-matches-cert", f"cannot read x5c[0] public key: {e}") from None
     if not hmac.compare_digest(jwk_spki, cert_spki):
         raise CheckFailed("jwk-matches-cert", "JWK public key differs from x5c[0]")
 
@@ -583,7 +585,7 @@ def verify_chain(x5c: list[str], trust: list[x509.Certificate], now: datetime) -
         verifier.verify(certs[0], certs[1:])
     except VerificationError as e:
         raise CheckFailed("x5c-chain", str(e)) from None
-    except (ValueError, TypeError) as e:  # bad base64 / DER, empty trust store, ...
+    except (ValueError, TypeError, UnsupportedAlgorithm) as e:  # bad base64 / DER, empty store, ...
         raise CheckFailed("x5c-chain", f"{type(e).__name__}: {e}") from None
 
 
@@ -637,7 +639,8 @@ class Report:
 
     @property
     def trusted(self) -> bool:
-        return any(c.name == "signature" and c.status == "PASS" for c in self.checks)
+        """Signature verified and no check failed anywhere."""
+        return not self.failed and any(c.name == "signature" and c.status == "PASS" for c in self.checks)
 
 
 def location_kind(location: str) -> Literal["cob", "cobv", "rec"]:
@@ -777,6 +780,10 @@ def _run_step(name: str, fn) -> Check:
     except CheckFailed as e:
         assert e.name == name, f"step {name!r} raised CheckFailed for {e.name!r}"
         return Check(name, "FAIL", e.detail)
+    except (AssertionError, PixError):  # programming errors; network errors (exit 3)
+        raise
+    except Exception as e:  # anything a hostile server can provoke must still yield a report
+        return Check(name, "FAIL", f"{type(e).__name__}: {e}")
     return Check(name, "PASS")
 
 
@@ -817,7 +824,7 @@ def verify_dynamic(location: str, resp: Response, fetch_jwks: Callable[[str], by
         jwk = state["jwk"]
         try:
             cert = x509.load_der_x509_certificate(base64.b64decode(jwk["x5c"][0], validate=True))
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, KeyError, IndexError, UnsupportedAlgorithm) as e:
             raise CheckFailed("x5c-thumbprint", f"x5c[0] is not a valid certificate: {e}") from None
         state["cert"] = cert
         check_thumbprint(cert, state["header"])
@@ -825,7 +832,7 @@ def verify_dynamic(location: str, resp: Response, fetch_jwks: Callable[[str], by
     def step_signature():
         try:
             verify_signature(state["alg"], jwk_public_key(state["jwk"]), state["si"], state["sig"])
-        except (ValueError, TypeError, KeyError) as e:
+        except (ValueError, TypeError, KeyError, UnsupportedAlgorithm) as e:
             raise CheckFailed("signature", f"{type(e).__name__}: {e}") from None
 
     steps = [
@@ -1058,7 +1065,7 @@ def _verify_locations(p: PixCode, args: argparse.Namespace) -> list[dict]:
             report.checks.insert(0, host)
         locations.append({"location": loc, "kind": kind,
                           "checks": [dataclasses.asdict(c) for c in report.checks],
-                          "payload": report.payload, "trusted": report.trusted and not report.failed})
+                          "payload": report.payload, "trusted": report.trusted})
     return locations
 
 

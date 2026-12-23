@@ -1507,6 +1507,48 @@ def test_https_get_total_deadline_stops_a_slow_drip():
     assert e.value.exit_code == pix.EXIT_NETWORK
 
 
+def test_https_get_total_deadline_stops_slow_headers():
+    pki = make_pki(site_host="localhost")
+
+    def drip(handler):  # each header byte arrives well within the per-read timeout
+        handler.wfile.write(b"HTTP/1.1 200 OK\r\n")
+        for _ in range(40):
+            handler.wfile.write(b"X")
+            handler.wfile.flush()
+            time.sleep(0.05)
+        handler.wfile.write(b": y\r\nContent-Length: 2\r\n\r\nok")
+    with tls_server(pki, {"/p": drip}) as port:
+        start = time.monotonic()
+        with pytest.raises(pix.PixError, match=r"over 0\.5 s") as e:
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), timeout=5, deadline=0.5)
+        assert time.monotonic() - start < 1.5
+    assert e.value.exit_code == pix.EXIT_NETWORK
+
+
+def test_https_get_total_deadline_stops_a_stalled_handshake():
+    with socket.create_server(("127.0.0.1", 0)) as srv:  # accepts TCP, never speaks TLS
+        port = srv.getsockname()[1]
+        start = time.monotonic()
+        with pytest.raises(pix.PixError, match=r"over 0\.5 s"):
+            pix.https_get(f"https://localhost:{port}/p", "x", timeout=5, deadline=0.5)
+        assert time.monotonic() - start < 1.5
+
+
+def test_https_get_deadline_never_returns_a_truncated_body():
+    pki = make_pki(site_host="localhost")
+
+    def drip(handler):  # no Content-Length: the body ends when the connection closes
+        handler.send_response(200)
+        handler.end_headers()
+        for _ in range(40):
+            handler.wfile.write(b"x")
+            handler.wfile.flush()
+            time.sleep(0.05)
+    with tls_server(pki, {"/p": drip}) as port:
+        with pytest.raises(pix.PixError, match="timed out"):
+            pix.https_get(f"https://localhost:{port}/p", "x", context=client_ctx(pki), timeout=5, deadline=0.5)
+
+
 def test_https_get_reads_body_in_chunks_up_to_the_cap():
     pki = make_pki(site_host="localhost")
     body = os.urandom(200_000)  # several 64 KiB reads
@@ -1585,6 +1627,7 @@ def test_https_get_connection_refused_names_host():
 
 def test_https_get_http_exception_mapped(monkeypatch):
     class Boom:
+        _create_connection = None  # https_get wraps it to watch the socket; request() fails first
         def __init__(self, *a, **k): pass
         def request(self, *a, **k): raise http.client.RemoteDisconnected("bye")
         def close(self): pass

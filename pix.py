@@ -18,10 +18,11 @@ import http.client
 import json
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
-import time
+import threading
 import unicodedata
 import urllib.parse
 import warnings
@@ -406,10 +407,52 @@ def _split_https_url(url: str) -> tuple[urllib.parse.SplitResult, str, int | Non
 _READ_CHUNK = 64 * 1024
 
 
+class _Watchdog:
+    """Shuts a connection down once `seconds` pass, whatever it is doing at the time.
+
+    Socket timeouts bound each operation only, so a peer sending a byte at a time during the
+    handshake, the headers or the body could otherwise keep a fetch alive indefinitely."""
+
+    def __init__(self, seconds: float):
+        self.fired = False
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(seconds, self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def watch(self, sock: socket.socket) -> None:
+        # Keep a duplicate descriptor: shutdown() acts on the connection itself, and the copy
+        # stays open (so its number cannot be reused under us) until close().
+        with self._lock:
+            self._sock = sock.dup()
+            if self.fired:
+                self._shutdown()
+
+    def _fire(self) -> None:
+        with self._lock:
+            self.fired = True
+            if self._sock is not None:
+                self._shutdown()
+
+    def _shutdown(self) -> None:
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        self._timer.cancel()
+        with self._lock:
+            if self._sock is not None:
+                self._sock.close()
+                self._sock = None
+
+
 def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
               timeout: float = 10.0, deadline: float = 30.0, max_bytes: int = 1 << 20) -> Response:
-    """GET over verified TLS. `timeout` bounds each socket operation, `deadline` the whole fetch."""
-    give_up = time.monotonic() + deadline
+    """GET over verified TLS. `timeout` bounds each socket operation; `deadline` bounds the
+    whole fetch (each TCP connect attempt, before there is a socket to stop, by `timeout`)."""
 
     def fail(msg: str) -> NoReturn:
         raise PixError(msg, EXIT_NETWORK)
@@ -424,9 +467,18 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
     if ctx.minimum_version < ssl.TLSVersion.TLSv1_2:
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
+    timed_out = f"timed out fetching from {host} (over {deadline:g} s)"
+    watchdog = _Watchdog(deadline)
     conn = resp = None
     try:
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        conn = http.client.HTTPSConnection(host, port, timeout=min(timeout, deadline), context=ctx)
+        create_connection = conn._create_connection
+
+        def watched_connection(*args, **kwargs) -> socket.socket:
+            sock = create_connection(*args, **kwargs)
+            watchdog.watch(sock)  # before the TLS handshake, which the peer can stall too
+            return sock
+        conn._create_connection = watched_connection
         conn.request("GET", path, headers={"Accept": accept, "User-Agent": "pix.py"})
         # The handshake finished in request(); read TLS state before getresponse(), which
         # closes the socket for HTTP/1.0 or "Connection: close" replies.
@@ -441,20 +493,20 @@ def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
             fail(f"response too large from {host}")
         chunks: list[bytes] = []
         size = 0
-        while True:  # each read1 is one socket read (<= timeout), so this ends by deadline + timeout
-            if time.monotonic() > give_up:
-                fail(f"timed out fetching from {host} (over {deadline:g} s)")
-            chunk = resp.read1(_READ_CHUNK)
-            if not chunk:
-                break
+        while chunk := resp.read1(_READ_CHUNK):
             size += len(chunk)
             if size > max_bytes:
                 fail(f"response too large from {host}")
             chunks.append(chunk)
+        if watchdog.fired:  # a shut-down connection reads as EOF: the body may be cut short
+            fail(timed_out)
         return Response(b"".join(chunks), resp.getheader("Content-Type") or "", chain, tls_version)
     except (OSError, ssl.SSLError, TimeoutError, http.client.HTTPException, UnicodeError) as e:
+        if watchdog.fired:
+            fail(timed_out)
         raise PixError(f"cannot fetch from {host}: {e}", EXIT_NETWORK) from e
     finally:  # the response holds its own reference to the socket: close both
+        watchdog.close()
         if resp is not None:
             resp.close()
         if conn is not None:

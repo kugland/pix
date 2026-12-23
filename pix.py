@@ -938,11 +938,14 @@ def _format_location(loc: dict) -> list[str]:
         lines.append(f"  [{c['status']}] {c['name']}" + (f"  {c['detail']}" if c["detail"] else ""))
     payload = loc.get("payload")
     dump = json.dumps(payload, indent=2, ensure_ascii=False) if payload is not None else None
+    checks = loc.get("checks", [])
     if loc.get("trusted"):
         lines.append(f"  {_VERIFIED}")
-    elif dump is not None or any(
-            c["status"] == "FAIL" and c["name"] != "host-production" for c in loc.get("checks", [])):
-        lines.append("  UNTRUSTED: signature not verified; do not rely on the content below")
+    else:
+        nfail = sum(c["status"] == "FAIL" for c in checks)
+        sig_ok = any(c["name"] == "signature" and c["status"] == "PASS" for c in checks)
+        lines.append(f"  UNTRUSTED: signature is valid but {nfail} check(s) failed" if sig_ok and nfail
+                     else "  UNTRUSTED: signature not verified")
     if dump is not None:
         lines += ["  " + ln for ln in dump.splitlines()]
     return lines
@@ -1046,7 +1049,7 @@ def _verify_locations(p: PixCode, args: argparse.Namespace) -> list[dict]:
             report.checks.insert(0, host)
         locations.append({"location": loc, "kind": kind,
                           "checks": [dataclasses.asdict(c) for c in report.checks],
-                          "payload": report.payload, "trusted": report.trusted})
+                          "payload": report.payload, "trusted": report.trusted and not report.failed})
     return locations
 
 

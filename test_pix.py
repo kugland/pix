@@ -1224,7 +1224,18 @@ def test_cli_online_security_failure(monkeypatch, capsys):
     fake_online(monkeypatch, make_pki(ev=False), {"txid": "t"}, [])
     code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
     assert pix.main(["decode", code]) == 2
-    assert "[FAIL] site-cert-ev" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[FAIL] site-cert-ev" in out
+    assert "Signature verified" not in out
+    assert "UNTRUSTED: signature is valid but 1 check(s) failed" in out
+
+
+def test_cli_online_security_failure_json_untrusted(monkeypatch, capsys):
+    fake_online(monkeypatch, make_pki(ev=False), {"txid": "t"}, [])
+    code = pix.PixCode(name="N", city="C", url="pix.example.com/cob/abc").encode()
+    assert pix.main(["decode", "--json", code]) == 2
+    loc = json.loads(capsys.readouterr().out)["locations"][0]
+    assert loc["trusted"] is False and loc["payload"] == {"txid": "t"}
 
 
 def test_cli_online_failed_signature_is_untrusted(monkeypatch, capsys):
@@ -1241,6 +1252,8 @@ def test_cli_online_homolog_not_fetched(monkeypatch, capsys):
     seen = []
     fake_online(monkeypatch, make_pki(), {}, seen)
     code = pix.PixCode(name="N", city="C", url="qrcode-h.banco.com.br/cob/abc").encode()
+    assert pix.main(["decode", code]) == 2 and seen == []
+    assert "UNTRUSTED" in capsys.readouterr().out
     assert pix.main(["decode", "--json", code]) == 2 and seen == []
     loc = json.loads(capsys.readouterr().out)["locations"][0]
     assert [c["name"] for c in loc["checks"]] == ["host-production"]

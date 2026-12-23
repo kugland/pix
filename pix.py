@@ -375,6 +375,8 @@ def _nonempty_str(v) -> bool:
 
 
 def check_header(header: dict) -> None:
+    if "crit" in header:
+        raise CheckFailed("jws-header", f"unsupported critical header parameters: {header['crit']!r}")
     for name in ("jku", "kid"):
         if not _nonempty_str(header.get(name)):
             raise CheckFailed("jws-header", f"missing {name}")
@@ -417,9 +419,11 @@ def select_jwk(jwks: dict, header: dict, alg: str) -> dict:
     if family == "ES" and jwk.get("crv") != _EC_CURVES[alg][0]:
         fail(f"crv {jwk.get('crv')!r} does not fit alg {alg}")
     try:
-        jwk_public_key(jwk)
+        key = jwk_public_key(jwk)
     except (ValueError, TypeError, KeyError):
         fail("malformed key parameters")
+    if isinstance(key, rsa.RSAPublicKey) and key.key_size < 2048:
+        fail(f"RSA modulus is {key.key_size} bits, need at least 2048")
     return jwk
 
 
@@ -474,13 +478,19 @@ def _require_digital_signature(policy, cert, ku) -> None:
         raise ValueError("KeyUsage lacks digitalSignature")
 
 
+def _forbid_ca(policy, cert, bc) -> None:
+    if bc.ca:
+        raise ValueError("signing certificate must not be a CA")
+
+
 def verify_chain(x5c: list[str], trust: list[x509.Certificate], now: datetime) -> None:
     try:
         if not isinstance(x5c, list) or not x5c:
             raise ValueError("empty x5c")
         certs = [x509.load_der_x509_certificate(base64.b64decode(c, validate=True)) for c in x5c]
         ee = ExtensionPolicy.permit_all().require_present(
-            x509.KeyUsage, Criticality.AGNOSTIC, _require_digital_signature)
+            x509.KeyUsage, Criticality.AGNOSTIC, _require_digital_signature
+        ).may_be_present(x509.BasicConstraints, Criticality.AGNOSTIC, _forbid_ca)
         verifier = (PolicyBuilder().store(Store(trust)).time(now)
                     .extension_policies(ee_policy=ee, ca_policy=ExtensionPolicy.webpki_defaults_ca())
                     .build_client_verifier())

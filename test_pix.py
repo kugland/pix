@@ -351,7 +351,7 @@ class PKI:
     alg: str
 
 
-def make_pki(alg="PS256", site_host="pix.example.com", ev=True, wildcard=False) -> PKI:
+def make_pki(alg="PS256", site_host="pix.example.com", ev=True, wildcard=False, sign_ca=False) -> PKI:
     # Every call builds a fresh root (unique key + name) so two PKIs never trust each other.
     nonce = base64.b16encode((x509.random_serial_number() & (2**64 - 1)).to_bytes(8, "big")).decode()
     root_key, inter_key = ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
@@ -368,7 +368,7 @@ def make_pki(alg="PS256", site_host="pix.example.com", ev=True, wildcard=False) 
     site_cert = _cert(_name(site_host), inter, inter_key, site_key, site_exts)
     sign_key = _sign_key_for(alg)
     sign_cert = _cert(_name(f"Signer {nonce}"), inter, inter_key, sign_key,
-                      [(x509.BasicConstraints(ca=False, path_length=None), True), (_DS_KU, True)])
+                      [(x509.BasicConstraints(ca=sign_ca, path_length=None), True), (_DS_KU, True)])
     der = lambda c: base64.b64encode(c.public_bytes(serialization.Encoding.DER)).decode()
     return PKI(root, inter, site_cert, site_key, sign_cert, sign_key, [root],
                [der(sign_cert), der(inter), der(root)], alg)
@@ -620,6 +620,36 @@ def test_verify_chain_error_mapping_and_ku():
     with pytest.raises(pix.CheckFailed) as e:
         pix.verify_chain([site, *x5c[1:]], pki.trust, NOW)
     assert e.value.name == "x5c-chain"
+
+
+def test_check_header_rejects_crit():
+    ok = {"jku": "https://x/y", "kid": "k", "x5t": "a"}
+    for crit in (["exp"], [], None, "x"):
+        with pytest.raises(pix.CheckFailed) as e:
+            pix.check_header({**ok, "crit": crit})
+        assert e.value.name == "jws-header"
+
+
+def test_verify_chain_rejects_ca_signing_cert():
+    pki = make_pki(sign_ca=True)
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.verify_chain(make_jwk(pki)["x5c"], pki.trust, NOW)
+    assert e.value.name == "x5c-chain"
+
+
+def test_select_jwk_rejects_small_rsa():
+    key = rsa.generate_private_key(65537, 1024)
+    n = key.public_key().public_numbers()
+    jwk = {"kid": "k1", "kty": "RSA", "n": _int_b64u(n.n), "e": _int_b64u(n.e),
+           "key_ops": ["verify"], "x5c": ["AA=="], "x5t": "AAAA"}
+    with pytest.raises(pix.CheckFailed) as e:
+        pix.select_jwk({"keys": [jwk]}, {"kid": "k1", "x5t": "AAAA"}, "PS256")
+    assert e.value.name == "jwk-select"
+
+
+def test_rsa_key_pool_gives_consecutive_pkis_distinct_keys():
+    a, b = make_pki("RS256"), make_pki("PS256")
+    assert a.sign_cert.public_key().public_numbers() != b.sign_cert.public_key().public_numbers()
 
 
 def test_make_jws_alg_override_and_delete():

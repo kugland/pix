@@ -1842,5 +1842,20 @@ def test_cli_composite_two_locations_in_order(monkeypatch, capsys):
     assert [s[0] for s in seen] == ["pix.example.com/cob/abc", "pix.example.com/rec/xyz"]
 
 
+def test_cli_location_kind_follows_the_tag_not_the_path(monkeypatch, capsys):
+    # 26.25 is a cob/cobv location even with a /rec/ segment; 80.25 is a rec location without one.
+    fake_online(monkeypatch, make_pki(), _good_payload(), [])
+    tlv = pix.tlv
+    body = (tlv("00", "01") + tlv("26", tlv("00", "br.gov.bcb.pix") + tlv("25", "pix.example.com/rec/abc"))
+            + tlv("52", "0000") + tlv("53", "986") + tlv("58", "BR") + tlv("59", "N") + tlv("60", "C")
+            + tlv("62", tlv("05", "***"))
+            + tlv("80", tlv("00", "br.gov.bcb.pix") + tlv("25", "pix.example.com/r/xyz")) + "6304")
+    pix.main(["decode", "--json", body + pix.crc16(body)])
+    cob, rec = json.loads(capsys.readouterr().out)["locations"]
+    payload_status = lambda loc: next(c for c in loc["checks"] if c["name"] == "payload-status")
+    assert (cob["kind"], payload_status(cob)["status"]) == ("cob", "PASS")
+    assert (rec["kind"], payload_status(rec)["detail"]) == ("rec", "not applicable to recurrence payloads")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

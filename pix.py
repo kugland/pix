@@ -917,8 +917,9 @@ _PAYLOAD_STEPS = ("payload-txid", "payload-status", "payload-expiry", "payload-k
 
 
 def verify_dynamic(location: str, resp: Response, fetch_jwks: Callable[[str], bytes],
-                   trust: list[x509.Certificate], now: datetime, qr_txid: str = "***") -> Report:
-    kind = location_kind(location)
+                   trust: list[x509.Certificate], now: datetime, qr_txid: str = "***",
+                   kind: Literal["cob", "cobv", "rec"] | None = None) -> Report:
+    kind = kind or location_kind(location)
     checks: list[Check] = []
     checks.append(Check("tls", "PASS") if resp.tls_version in ("TLSv1.2", "TLSv1.3")
                   else Check("tls", "FAIL", f"TLS version {resp.tls_version!r} is below 1.2"))
@@ -1292,7 +1293,9 @@ def _cmd_encode(args: argparse.Namespace) -> int:
 def _verify_locations(p: PixCode, args: argparse.Namespace) -> list[dict]:
     locations: list[dict] = []
     trust, ctx = None, None
-    for loc, kind in [(u, k) for u, k in ((p.url, p.url and location_kind(p.url)), (p.rec_url, "rec")) if u]:
+    # The tag decides the kind: 26.25 holds cob/cobv locations, 80.25 recurrence ones.
+    account_kind = "cobv" if p.url and location_kind(p.url) == "cobv" else "cob"
+    for loc, kind in [(u, k) for u, k in ((p.url, account_kind), (p.rec_url, "rec")) if u]:
         host = check_host(loc, args.allow_homolog)
         report = Report([host])
         if host.status != "FAIL":
@@ -1304,7 +1307,7 @@ def _verify_locations(p: PixCode, args: argparse.Namespace) -> list[dict]:
                 params = {k: v for k, v in (("codMun", args.cod_mun), ("DPP", args.dpp)) if v}
             resp = fetch_jws(loc, params, context=ctx)
             report = verify_dynamic(loc, resp, lambda jku: fetch_jwks(jku, context=ctx), trust,
-                                    datetime.now(UTC), qr_txid=p.txid)
+                                    datetime.now(UTC), qr_txid=p.txid, kind=kind)
             report.checks.insert(0, host)
         locations.append({"location": loc, "kind": kind,
                           "checks": [dataclasses.asdict(c) for c in report.checks],

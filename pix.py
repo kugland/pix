@@ -26,7 +26,7 @@ import urllib.parse
 import warnings
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -142,16 +142,10 @@ def ascii_fold(text: str) -> str:
     return folded
 
 
-def parse_amount(text: str) -> Decimal:
-    text = text.strip()
-    if "," in text and "." in text:
-        raise PixError("use '.' or ',' as decimal separator, not both")
-    if "," in text:
-        text = text.replace(",", ".", 1)
-    try:
-        d = Decimal(text)
-    except InvalidOperation:
-        raise PixError(f"invalid amount {text!r}") from None
+_AMOUNT_RE = re.compile(r"[0-9]+(?:\.[0-9]*)?|\.[0-9]+")  # plain decimal: no sign, exponent, '_', NaN
+
+
+def check_amount(d: Decimal) -> Decimal:
     if not d.is_finite() or d <= 0:
         raise PixError("amount must be a positive number")
     if d.as_tuple().exponent < -2:
@@ -159,6 +153,21 @@ def parse_amount(text: str) -> Decimal:
     if len(f"{d:.2f}") > 13:
         raise PixError("amount too large (max 13 characters)")
     return d
+
+
+def parse_amount(text: str) -> Decimal:
+    text = text.strip()
+    if "," in text and "." in text:
+        raise PixError("use '.' or ',' as decimal separator, not both")
+    if "," in text:
+        text = text.replace(",", ".", 1)
+    if not _AMOUNT_RE.fullmatch(text):
+        raise PixError(f"invalid amount {text!r}")
+    return check_amount(Decimal(text))
+
+
+def _has_control(text: str) -> bool:
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)
 
 
 def _require_ascii(name: str, value: str | None) -> None:
@@ -204,6 +213,8 @@ class PixCode:
 
         if req("00", "payload format").value != "01":
             raise PixError("payload format indicator (00) must be 01")
+        if "01" in top and top["01"].value not in ("11", "12"):
+            raise PixError(f"point of initiation method (01) must be 11 or 12, got {top['01'].value!r}")
         tmpl = next((f for f in fields if f.id in TEMPLATE_IDS - {"62", "80"}
                      and any(c.id == "00" and c.value == PIX_GUI for c in f.children)), None)
         if tmpl is None:
@@ -221,10 +232,13 @@ class PixCode:
                 rec_url = rec.get("25")
         amount = None
         if "54" in top:
+            raw = top["54"].value
+            if not _AMOUNT_RE.fullmatch(raw) or len(raw) > 13:
+                raise PixError(f"invalid amount field 54: {raw!r}")
             try:
-                amount = Decimal(top["54"].value)
-            except InvalidOperation:
-                raise PixError(f"invalid amount field 54: {top['54'].value!r}") from None
+                amount = check_amount(Decimal(raw))
+            except PixError as e:
+                raise PixError(f"invalid amount field 54: {raw!r} ({e.message})") from None
         txid = "***"
         if "62" in top:
             txid = next((c.value for c in top["62"].children if c.id == "05"), "***")
@@ -235,9 +249,16 @@ class PixCode:
     def encode(self) -> str:
         if self.rec_url:
             raise PixError("encoding composite codes is not supported")
-        dynamic = bool(self.url)
-        if dynamic == bool(self.key):
+        for label, value in (("name", self.name), ("city", self.city), ("key", self.key), ("url", self.url),
+                             ("info", self.info), ("txid", self.txid), ("fss", self.fss), ("cep", self.cep)):
+            if value is not None and _has_control(value):
+                raise PixError(f"{label} must not contain control characters")
+        if (self.key is None) == (self.url is None):
             raise PixError("exactly one of key or url is required")
+        dynamic = self.url is not None
+        for label, value in (("key", self.key), ("info", self.info)):
+            if value == "":
+                raise PixError(f"{label} must not be empty")
         for label, value in (("key", self.key), ("info", self.info), ("txid", self.txid),
                              ("url", self.url), ("fss", self.fss), ("cep", self.cep)):
             _require_ascii(label, value)
@@ -268,7 +289,7 @@ class PixCode:
             out += tlv("01", "12")
         out += tlv("26", tlv("00", PIX_GUI) + account) + tlv("52", "0000") + tlv("53", "986")
         if self.amount is not None:
-            out += tlv("54", f"{parse_amount(str(self.amount)):.2f}")
+            out += tlv("54", f"{check_amount(self.amount):.2f}")
         out += tlv("58", "BR") + tlv("59", name) + tlv("60", city)
         if self.cep is not None:
             out += tlv("61", self.cep)

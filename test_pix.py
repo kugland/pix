@@ -130,6 +130,64 @@ def test_encode_rejects(kwargs, msg):
         pix.PixCode(**{**base, **kwargs}).encode()
 
 
+def _raw_code(amount=None, poi=None) -> str:
+    t = pix.tlv
+    body = (t("00", "01") + ("" if poi is None else t("01", poi))
+            + t("26", t("00", "br.gov.bcb.pix") + t("01", "k")) + t("52", "0000") + t("53", "986")
+            + ("" if amount is None else t("54", amount))
+            + t("58", "BR") + t("59", "N") + t("60", "C") + t("62", t("05", "***")) + "6304")
+    return body + pix.crc16(body)
+
+
+@pytest.mark.parametrize("amount", ["10", "10.5", "10.50", "0.01", "1234567890.12"])
+def test_decode_accepts_amount(amount):
+    assert pix.PixCode.from_string(_raw_code(amount=amount)).amount == Decimal(amount)
+
+
+@pytest.mark.parametrize("amount", ["NaN", "-5", "1e3", "1_0", "Infinity", "+5", " 5", "1,00", "",
+                                    "0", "0.00", "1.005", "12345678901.00", "\u0661"])
+def test_decode_rejects_bad_amount(amount):
+    with pytest.raises(pix.PixError, match="amount"):
+        pix.PixCode.from_string(_raw_code(amount=amount))
+
+
+@pytest.mark.parametrize("poi", ["11", "12"])
+def test_decode_accepts_point_of_initiation(poi):
+    assert pix.PixCode.from_string(_raw_code(poi=poi)).key == "k"
+
+
+@pytest.mark.parametrize("poi", ["13", "1", "", "ab", "011"])
+def test_decode_rejects_bad_point_of_initiation(poi):
+    with pytest.raises(pix.PixError, match="01"):
+        pix.PixCode.from_string(_raw_code(poi=poi))
+
+
+def test_cli_decode_bad_amount_is_exit_1(capsys):
+    assert pix.main(["decode", _raw_code(amount="NaN")]) == 1
+    assert capsys.readouterr().err.startswith("error: ")
+
+
+@pytest.mark.parametrize("kwargs", [dict(name="N\x01"), dict(city="C\x7f"), dict(key="k\n"),
+                                    dict(info="i\x1b"), dict(txid="T\t1"),
+                                    dict(key=None, url="pix.example.com/a\x00")])
+def test_encode_rejects_control_characters(kwargs):
+    with pytest.raises(pix.PixError, match="control"):
+        pix.PixCode(**{**dict(name="N", city="C", key="k"), **kwargs}).encode()
+
+
+@pytest.mark.parametrize("kwargs, msg", [(dict(key=""), "key must not be empty"),
+                                         (dict(info=""), "info must not be empty")])
+def test_encode_rejects_empty_key_and_info(kwargs, msg):
+    with pytest.raises(pix.PixError, match=msg):
+        pix.PixCode(**{**dict(name="N", city="C", key="k"), **kwargs}).encode()
+
+
+def test_cli_encode_empty_info_is_exit_1(capsys):
+    assert pix.main(["encode", "--key", "k", "--name", "N", "--city", "C", "--info", ""]) == 1
+    cap = capsys.readouterr()
+    assert cap.out == "" and "info must not be empty" in cap.err
+
+
 def test_encode_dynamic():
     s = pix.PixCode(name="N", city="C", url="pix.example.com/abc").encode()
     assert s.startswith("000201010212") and "62070503***" in s
@@ -144,7 +202,8 @@ def test_parse_amount_ok(text, expected):
     assert f"{pix.parse_amount(text):.2f}" == expected
 
 
-@pytest.mark.parametrize("text", ["0", "-1", "1.234,56", "1.005", "abc", "99999999999.00"])
+@pytest.mark.parametrize("text", ["0", "-1", "1.234,56", "1.005", "abc", "99999999999.00",
+                                  "1e3", "1_0", "NaN", "+5", "Infinity"])
 def test_parse_amount_bad(text):
     with pytest.raises(pix.PixError):
         pix.parse_amount(text)

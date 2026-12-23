@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Literal, NoReturn
 
 import zxingcpp
 from cryptography import x509
@@ -339,36 +339,55 @@ def read_image(path: Path) -> str:
         raise PixError(f"more than one QR code in {path}")
     return results[0].text
 
+
 # ---- fetch ----
+
+
+@dataclass
+class Response:
+    body: bytes
+    content_type: str
+    peer_chain: list[bytes]  # DER, leaf first
+    tls_version: str
+
 
 def _has_ctl(text: str) -> bool:
     return any(ord(c) <= 0x20 or ord(c) == 0x7F for c in text)
+
+
+def _split_https_url(url: str) -> tuple[urllib.parse.SplitResult, str, int | None]:
+    """Vet an https URL; return (parts, host, port). ValueError's reason reads after "URL"."""
+    if _has_ctl(url) or not url.isascii():
+        raise ValueError("contains whitespace, control or non-ASCII characters")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port, host = parts.port, parts.hostname
+    except ValueError:
+        raise ValueError("is malformed") from None
+    if parts.scheme != "https":
+        raise ValueError("is not https")
+    if "@" in parts.netloc:
+        raise ValueError("contains userinfo")
+    if not host:
+        raise ValueError("has no host")
+    return parts, host, port
 
 
 _READ_CHUNK = 64 * 1024
 
 
 def https_get(url: str, accept: str, *, context: ssl.SSLContext | None = None,
-              timeout: float = 10.0, deadline: float = 30.0, max_bytes: int = 1 << 20) -> "Response":
+              timeout: float = 10.0, deadline: float = 30.0, max_bytes: int = 1 << 20) -> Response:
     """GET over verified TLS. `timeout` bounds each socket operation, `deadline` the whole fetch."""
     give_up = time.monotonic() + deadline
-    def fail(msg: str):
+
+    def fail(msg: str) -> NoReturn:
         raise PixError(msg, EXIT_NETWORK)
 
-    if _has_ctl(url) or not url.isascii():
-        fail("refusing URL with whitespace, control or non-ASCII characters")
     try:
-        parts = urllib.parse.urlsplit(url)
-        port = parts.port
-        host = parts.hostname
-    except ValueError:
-        fail("refusing malformed URL")
-    if parts.scheme != "https":
-        fail("refusing non-https URL")
-    if "@" in parts.netloc:
-        fail("refusing URL with userinfo")
-    if not host:
-        fail("refusing URL without host")
+        parts, host, port = _split_https_url(url)
+    except ValueError as e:
+        fail(f"refusing URL that {e}")
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
 
     ctx = context if context is not None else ssl.create_default_context()
@@ -418,7 +437,7 @@ def tls_context(trust: list[x509.Certificate]) -> ssl.SSLContext:
     return ssl.create_default_context(cadata=pem)
 
 
-def fetch_jws(location: str, params: dict[str, str] | None = None, **kw) -> "Response":
+def fetch_jws(location: str, params: dict[str, str] | None = None, **kw) -> Response:
     validate_location(location)
     query = "?" + urllib.parse.urlencode(params) if params else ""
     return https_get("https://" + location + query, "application/jose", **kw)
@@ -427,7 +446,9 @@ def fetch_jws(location: str, params: dict[str, str] | None = None, **kw) -> "Res
 def fetch_jwks(jku: str, **kw) -> bytes:
     return https_get(jku, "application/json", **kw).body
 
+
 # ---- verify ----
+
 
 class CheckFailed(Exception):
     def __init__(self, name: str, detail: str):
@@ -454,10 +475,6 @@ def b64url_decode(s: str) -> bytes:
         return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
     except binascii.Error as e:
         raise ValueError(str(e)) from None
-
-
-def _b64url_encode(b: bytes) -> str:
-    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
 def parse_jws(data: bytes) -> tuple[dict, bytes, bytes, bytes]:
@@ -508,7 +525,7 @@ _THUMBPRINTS = (("x5t", hashlib.sha1), ("x5t#S256", hashlib.sha256))  # noqa: S3
 
 
 def select_jwk(jwks: dict, header: dict, alg: str) -> dict:
-    def fail(detail):
+    def fail(detail: str) -> NoReturn:
         raise CheckFailed("jwk-select", detail)
 
     keys = jwks.get("keys") if isinstance(jwks, dict) else None
@@ -655,14 +672,6 @@ def verify_signature(alg: str, key, signing_input: bytes, signature: bytes) -> N
 
 
 @dataclass
-class Response:
-    body: bytes
-    content_type: str
-    peer_chain: list[bytes]
-    tls_version: str
-
-
-@dataclass
 class Check:
     name: str
     status: str
@@ -744,26 +753,18 @@ def _site_checks(resp: Response) -> list[Check]:
 
 
 def _jku_host_check(jku, location: str) -> None:
-    def fail(detail):
+    def fail(detail: str) -> NoReturn:
         raise CheckFailed("jku-host", detail)
 
     if not isinstance(jku, str):
         fail("jku is not a string")
-    if _has_ctl(jku) or not jku.isascii():
-        fail("jku contains whitespace, control or non-ASCII characters")
     try:
-        parts = urllib.parse.urlsplit(jku)
-        port = parts.port
-        hostname = parts.hostname
-    except ValueError:
-        fail("jku is not a valid URL")
-    if parts.scheme != "https":
-        fail("jku must use https")
-    if "@" in parts.netloc:
-        fail("jku must not contain userinfo")
+        _, hostname, port = _split_https_url(jku)
+    except ValueError as e:
+        fail(f"jku URL {e}")
     if port not in (None, 443):
         fail(f"jku port {port} is not allowed")
-    if hostname is None or hostname.lower() != _location_host(location):
+    if hostname.lower() != _location_host(location):
         fail(f"jku host {hostname!r} differs from the location host")
 
 
@@ -954,6 +955,7 @@ def load_trust_store() -> list[x509.Certificate]:
         raise PixError("no trusted CA certificates found", EXIT_NETWORK)
     return list(certs.values())
 
+
 # ---- cli ----
 
 
@@ -978,9 +980,8 @@ def _field_dict(f: Field) -> dict:
     return {"id": f.id, "value": f.value, "children": [_field_dict(c) for c in f.children]}
 
 
-def decode_result(code: str, locations: list[dict]) -> dict:
+def decode_result(code: str, p: PixCode, locations: list[dict]) -> dict:
     """Build the decode result shared by the text and JSON formatters."""
-    p = PixCode.from_string(code)
     return {
         "code": code.strip(),
         "kind": p.kind,
@@ -1168,7 +1169,8 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         code = args.code or ""
     if not code.strip():
         raise PixError("no BR Code given (pass CODE, '-', or --image)")
-    result = decode_result(code, [] if args.offline else _verify_locations(PixCode.from_string(code), args))
+    p = PixCode.from_string(code)
+    result = decode_result(code, p, [] if args.offline else _verify_locations(p, args))
     print(json.dumps(result, indent=2, ensure_ascii=False) if args.json else format_text(result))
     return EXIT_SECURITY if any(
         c["status"] == "FAIL" for l in result["locations"] for c in l["checks"]) else EXIT_OK
